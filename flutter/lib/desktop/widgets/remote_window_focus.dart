@@ -8,12 +8,14 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:uuid/uuid.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../../common.dart';
-import '../../common/shared_state.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
+import '../../generated_bridge.dart'
+    if (dart.library.html) '../../web/bridge.dart';
 import '../../mobile/widgets/mobile_video_quality.dart';
 import '../../mobile/widgets/remote_window_focus.dart';
 import '../../models/model.dart';
@@ -918,19 +920,32 @@ class _PreSessionWindowFocusDialogState
     extends State<_PreSessionWindowFocusDialog> {
   List<RemoteAppWindow>? _windows;
   String? _statusMessage;
+  bool _needsPassword = false;
+  String? _passwordError;
+  bool _rememberPassword = true;
+  final _passwordController = TextEditingController();
+  String _effectivePassword = '';
+  bool _effectiveIsSharedPassword = false;
+
   int? _existingWindowId;
   int _existingDisplay = 0;
   List<Rect> _existingDisplays = const [];
-  FFI? _tempFfi;
-  bool _ownsSharedStates = false;
-  bool _handedOff = false;
-  Worker? _piWorker;
+
+  SessionID? _probeSessionId;
+  StreamSubscription<EventToUI>? _probeSub;
   Timer? _retryTimer;
-  Timer? _closedWatch;
+  bool _probePeerWindows = false;
+  bool _probePeerSupportsFocus = false;
+  bool _probeKeyboardPerm = true;
+  bool _probePeerReady = false;
+  Future<void>? _closeFuture;
+  bool get _closingProbe => _closeFuture != null;
 
   @override
   void initState() {
     super.initState();
+    _effectivePassword = widget.password;
+    _effectiveIsSharedPassword = widget.isSharedPassword;
     unawaited(_loadWindows());
   }
 
@@ -942,7 +957,7 @@ class _PreSessionWindowFocusDialogState
       await _loadFromExistingWindow(activeWindowId);
       return;
     }
-    await _loadViaTemporarySession();
+    await _loadViaProbeSession();
   }
 
   Future<void> _loadFromExistingWindow(int activeWindowId) async {
@@ -954,7 +969,7 @@ class _PreSessionWindowFocusDialogState
       );
       if (!mounted) return;
       if (raw is! String) {
-        await _loadViaTemporarySession();
+        await _loadViaProbeSession();
         return;
       }
       final data = jsonDecode(raw) as Map<String, dynamic>;
@@ -990,96 +1005,213 @@ class _PreSessionWindowFocusDialogState
     } catch (e) {
       debugPrint('Failed to query remote windows from existing session: $e');
       if (mounted) {
-        await _loadViaTemporarySession();
+        await _loadViaProbeSession();
       }
     }
   }
 
-  Future<void> _loadViaTemporarySession() async {
-    initSharedStates(widget.peerId);
-    _ownsSharedStates = true;
-    final ffi = FFI(null);
-    _tempFfi = ffi;
-    ffi.ffiModel.updateEventListener(ffi.sessionId, widget.peerId);
-    ffi.ffiModel.onRemoteWindows = _onTempRemoteWindows;
-    _piWorker = ever(ffi.ffiModel.pi.isSet, (bool isSet) {
-      if (isSet) _onTempPeerReady(ffi);
-    });
-    _closedWatch = Timer.periodic(const Duration(milliseconds: 300), (timer) {
-      if (!mounted || _handedOff) {
-        timer.cancel();
-        return;
-      }
-      if (ffi.closed && _windows == null && _statusMessage == null) {
-        timer.cancel();
-        if (mounted) Navigator.of(context).maybePop();
-      }
-    });
-    ffi.start(
-      widget.peerId,
-      password: widget.password,
-      isSharedPassword: widget.isSharedPassword,
-      forceRelay: widget.forceRelay,
+  Future<void> _loadViaProbeSession() async {
+    final sessionId = const Uuid().v4obj();
+    final addRes = bind.sessionAddSync(
+      sessionId: sessionId,
+      id: widget.peerId,
+      isFileTransfer: false,
+      isViewCamera: false,
+      isPortForward: false,
+      isRdp: false,
+      isTerminal: false,
+      switchUuid: '',
+      forceRelay: widget.forceRelay ?? false,
+      password: _effectivePassword,
+      isSharedPassword: _effectiveIsSharedPassword,
+      connToken: null,
+      loginMethod: '',
     );
-    if (ffi.ffiModel.pi.isSet.value) {
-      _onTempPeerReady(ffi);
+    if (addRes.isNotEmpty) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = translate(addRes);
+        });
+      }
+      return;
     }
+    _probeSessionId = sessionId;
+    final stream = bind.sessionStart(sessionId: sessionId, id: widget.peerId);
+    _probeSub = stream.listen(
+      (message) => _onProbeMessage(sessionId, message),
+      onError: (Object error) {
+        debugPrint('Pre-session remote window probe error: $error');
+        if (mounted && _windows == null && _statusMessage == null) {
+          setState(() {
+            _statusMessage = error.toString();
+          });
+        }
+      },
+    );
   }
 
-  void _onTempPeerReady(FFI ffi) {
-    if (!mounted || _handedOff || _windows != null || _statusMessage != null) {
+  void _onProbeMessage(SessionID sessionId, EventToUI message) {
+    if (!mounted || _closingProbe || _probeSessionId != sessionId) return;
+    if (message is EventToUI_Rgba) {
+      platformFFI.nextRgba(sessionId, message.field0);
       return;
     }
-    final peerSupports =
-        ffi.ffiModel.pi.platformAdditions['remote_window_focus'] == true;
-    final supported =
-        ffi.ffiModel.isPeerWindows && ffi.ffiModel.keyboard && peerSupports;
-    if (!supported) {
-      setState(() {
-        _statusMessage = translate(peerSupports
-            ? 'window_focus_keyboard_permission_tip'
-            : 'window_focus_peer_upgrade_tip');
-      });
-      unawaited(_cleanupTempSession(closeSession: true));
+    if (message is! EventToUI_Event) return;
+    if (message.field0 == 'close') {
+      _retryTimer?.cancel();
+      if (_windows == null && _statusMessage == null && !_needsPassword) {
+        setState(() {
+          _statusMessage = translate('Connection Error');
+        });
+      }
       return;
     }
-    unawaited(_requestTempWindows(ffi));
-    _retryTimer?.cancel();
-    _retryTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted || _handedOff || _windows != null || ffi.closed) {
-        timer.cancel();
+    Map<String, dynamic>? evt;
+    try {
+      final decoded = jsonDecode(message.field0);
+      if (decoded is Map<String, dynamic>) evt = decoded;
+    } catch (_) {
+      return;
+    }
+    if (evt == null) return;
+    final name = evt['name'];
+    if (name == 'permission') {
+      if (evt.containsKey('keyboard')) {
+        _probeKeyboardPerm = evt['keyboard'] == 'true';
+        if (_probePeerReady && !_probeKeyboardPerm && _windows == null) {
+          setState(() {
+            _statusMessage = translate('window_focus_keyboard_permission_tip');
+          });
+          unawaited(_closeProbeSession());
+        }
+      }
+    } else if (name == 'sync_platform_additions') {
+      _parsePlatformAdditions(evt['data'] ?? evt['platform_additions']);
+    } else if (name == 'peer_info') {
+      _probePeerWindows = evt['platform'] == kPeerPlatformWindows;
+      _parsePlatformAdditions(evt['platform_additions']);
+      _probePeerReady = true;
+      if (_needsPassword) {
+        setState(() {
+          _needsPassword = false;
+          _passwordError = null;
+        });
+      }
+      if (!_probePeerWindows || !_probePeerSupportsFocus || !_probeKeyboardPerm) {
+        setState(() {
+          _statusMessage = translate(_probePeerSupportsFocus
+              ? 'window_focus_keyboard_permission_tip'
+              : 'window_focus_peer_upgrade_tip');
+        });
+        unawaited(_closeProbeSession());
         return;
       }
-      unawaited(_requestTempWindows(ffi));
-    });
+      unawaited(_requestProbeWindows(sessionId));
+      _retryTimer?.cancel();
+      _retryTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted ||
+            _closingProbe ||
+            _windows != null ||
+            _probeSessionId != sessionId) {
+          timer.cancel();
+          return;
+        }
+        unawaited(_requestProbeWindows(sessionId));
+      });
+    } else if (name == 'remote_windows') {
+      final raw = evt['windows'];
+      if (raw is! String) return;
+      try {
+        final snapshot = jsonDecode(raw);
+        if (snapshot is! List) return;
+        final parsed = snapshot
+            .map(RemoteAppWindow.parse)
+            .whereType<RemoteAppWindow>()
+            .toList();
+        _retryTimer?.cancel();
+        setState(() {
+          _needsPassword = false;
+          _windows = parsed;
+        });
+      } on FormatException catch (error) {
+        debugPrint('Invalid pre-session remote window list: ${error.message}');
+      }
+    } else if (name == 'msgbox') {
+      _handleProbeMsgBox(evt);
+    }
   }
 
-  Future<void> _requestTempWindows(FFI ffi) async {
+  void _parsePlatformAdditions(Object? raw) {
+    if (raw is! String || raw.isEmpty) return;
+    try {
+      final map = jsonDecode(raw);
+      if (map is Map && map['remote_window_focus'] == true) {
+        _probePeerSupportsFocus = true;
+      }
+    } catch (_) {}
+  }
+
+  void _handleProbeMsgBox(Map<String, dynamic> evt) {
+    final type = evt['type']?.toString() ?? '';
+    final title = evt['title']?.toString() ?? '';
+    final text = evt['text']?.toString() ?? '';
+    if (type == 'input-password' || type == 're-input-password') {
+      final errText = title.isNotEmpty ? title : text;
+      setState(() {
+        _needsPassword = true;
+        _passwordError = type == 're-input-password' && errText.isNotEmpty
+            ? translate(errText)
+            : null;
+      });
+      return;
+    }
+    if (type == 'success' ||
+        type == 'wait-remote-accept-nook' ||
+        type == 'restarting' ||
+        type == 'restarting-show') {
+      return;
+    }
+    final displayText = text.isNotEmpty
+        ? translate(text)
+        : (title.isNotEmpty ? translate(title) : translate('Connection Error'));
+    setState(() {
+      _needsPassword = false;
+      _statusMessage = displayText;
+    });
+    unawaited(_closeProbeSession());
+  }
+
+  Future<void> _submitPassword() async {
+    final sessionId = _probeSessionId;
+    if (sessionId == null) return;
+    final pwd = _passwordController.text;
+    _effectivePassword = pwd;
+    _effectiveIsSharedPassword = false;
+    setState(() {
+      _needsPassword = false;
+      _passwordError = null;
+    });
+    try {
+      await bind.sessionLogin(
+        sessionId: sessionId,
+        osUsername: '',
+        osPassword: '',
+        password: pwd,
+        remember: _rememberPassword,
+      );
+    } catch (error) {
+      debugPrint('Pre-session login failed: $error');
+    }
+  }
+
+  Future<void> _requestProbeWindows(SessionID sessionId) async {
     try {
       await bind.sessionSendPointer(
-        sessionId: ffi.sessionId,
+        sessionId: sessionId,
         msg: '{"k":"remote-windows","v":{}}',
       );
     } catch (error) {
       debugPrint('Pre-session remote window list request failed: $error');
-    }
-  }
-
-  void _onTempRemoteWindows(String data) {
-    if (!mounted || _handedOff) return;
-    try {
-      final snapshot = jsonDecode(data);
-      if (snapshot is! List) return;
-      final parsed = snapshot
-          .map(RemoteAppWindow.parse)
-          .whereType<RemoteAppWindow>()
-          .toList();
-      _retryTimer?.cancel();
-      setState(() {
-        _windows = parsed;
-      });
-    } on FormatException catch (error) {
-      debugPrint('Invalid pre-session remote window list: ${error.message}');
     }
   }
 
@@ -1100,51 +1232,41 @@ class _PreSessionWindowFocusDialogState
       );
       return;
     }
-    final ffi = _tempFfi;
-    if (ffi == null) return;
-    _handedOff = true;
-    final handoffSessionId = ffi.sessionId.toString();
-    rustDeskWinManager.cacheHandoffPeerData(
-      widget.peerId,
-      ffi.ffiModel.cachedPeerData.toString(),
-    );
     if (mounted) Navigator.of(context).pop();
-    await _cleanupTempSession(closeSession: false);
+    await _closeProbeSession();
     await rustDeskWinManager.openFocusWindow(
       peerId: widget.peerId,
       focusWindowId: window.id,
       focusWindowJson: window.toJson(),
-      sourceWindowId: kMainWindowId,
-      sessionId: handoffSessionId,
+      password: _effectivePassword,
+      isSharedPassword: _effectiveIsSharedPassword,
+      forceRelay: widget.forceRelay,
     );
   }
 
-  Future<void> _cleanupTempSession({required bool closeSession}) async {
+  Future<void> _closeProbeSession() {
+    return _closeFuture ??= _doCloseProbeSession();
+  }
+
+  Future<void> _doCloseProbeSession() async {
     _retryTimer?.cancel();
     _retryTimer = null;
-    _closedWatch?.cancel();
-    _closedWatch = null;
-    _piWorker?.dispose();
-    _piWorker = null;
-    final ffi = _tempFfi;
-    _tempFfi = null;
-    if (ffi != null) {
-      ffi.ffiModel.onRemoteWindows = null;
-      ffi.dialogManager.dismissAll();
-      await ffi.textureModel.onRemotePageDispose(closeSession);
-      await ffi.close(closeSession: closeSession);
-    }
-    if (_ownsSharedStates) {
-      _ownsSharedStates = false;
-      removeSharedStates(widget.peerId);
+    final sub = _probeSub;
+    _probeSub = null;
+    await sub?.cancel();
+    final sessionId = _probeSessionId;
+    _probeSessionId = null;
+    if (sessionId != null) {
+      try {
+        await bind.sessionClose(sessionId: sessionId);
+      } catch (_) {}
     }
   }
 
   @override
   void dispose() {
-    if (!_handedOff) {
-      unawaited(_cleanupTempSession(closeSession: true));
-    }
+    _passwordController.dispose();
+    unawaited(_closeProbeSession());
     super.dispose();
   }
 
@@ -1156,28 +1278,64 @@ class _PreSessionWindowFocusDialogState
       title: Text(translate('Focus a remote window')),
       content: SizedBox(
         width: 420,
-        height: 290,
-        child: status != null
-            ? Center(child: Text(status))
-            : windows == null
-                ? const Center(child: CircularProgressIndicator())
-                : windows.isEmpty
-                    ? Center(child: Text(translate('No visible remote windows')))
-                    : ListView.builder(
-                        itemCount: windows.length,
-                        itemBuilder: (_, index) {
-                          final window = windows[index];
-                          return ListTile(
-                            title: Text(window.title,
-                                maxLines: 2, overflow: TextOverflow.ellipsis),
-                            subtitle:
-                                window.app.isEmpty ? null : Text(window.app),
-                            onTap: () => unawaited(_openWindow(window)),
-                          );
-                        },
+        height: _needsPassword ? 150 : 290,
+        child: _needsPassword
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: _passwordController,
+                    obscureText: true,
+                    autofocus: true,
+                    decoration: InputDecoration(
+                      labelText: translate('Password'),
+                      errorText: _passwordError,
+                    ),
+                    onSubmitted: (_) => unawaited(_submitPassword()),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Checkbox(
+                        value: _rememberPassword,
+                        onChanged: (v) =>
+                            setState(() => _rememberPassword = v ?? true),
                       ),
+                      Text(translate('Remember password')),
+                    ],
+                  ),
+                ],
+              )
+            : status != null
+                ? Center(child: Text(status))
+                : windows == null
+                    ? const Center(child: CircularProgressIndicator())
+                    : windows.isEmpty
+                        ? Center(
+                            child: Text(translate('No visible remote windows')))
+                        : ListView.builder(
+                            itemCount: windows.length,
+                            itemBuilder: (_, index) {
+                              final window = windows[index];
+                              return ListTile(
+                                title: Text(window.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis),
+                                subtitle: window.app.isEmpty
+                                    ? null
+                                    : Text(window.app),
+                                onTap: () => unawaited(_openWindow(window)),
+                              );
+                            },
+                          ),
       ),
       actions: [
+        if (_needsPassword)
+          TextButton(
+            onPressed: () => unawaited(_submitPassword()),
+            child: Text(translate('OK')),
+          ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: Text(translate(status != null ? 'OK' : 'Cancel')),

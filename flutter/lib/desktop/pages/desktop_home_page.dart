@@ -872,12 +872,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           display: args['display'] as int?,
           displayRect: displayRect,
         );
-      } else if (call.method == kWindowEventGetCachedSessionData) {
-        final args = jsonDecode(call.arguments) as Map<String, dynamic>;
-        final id = args['id'];
-        if (id is String) {
-          return rustDeskWinManager.takeHandoffPeerData(id);
-        }
       } else if (call.method == kWindowEventRemoteWindowCoords) {
         final windowId = int.tryParse(call.arguments);
         if (windowId != null) {

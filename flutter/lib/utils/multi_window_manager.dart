@@ -67,14 +67,6 @@ class RustDeskMultiWindowManager {
   final List<int> _terminalWindows = List.empty(growable: true);
   final Map<int, ({String peerId, String remoteWindowId, int display})>
       _focusedWindows = {};
-  final Map<String, String> _pendingHandoffCachedPeerData = {};
-
-  void cacheHandoffPeerData(String peerId, String cachedData) {
-    _pendingHandoffCachedPeerData[peerId] = cachedData;
-  }
-
-  String? takeHandoffPeerData(String peerId) =>
-      _pendingHandoffCachedPeerData.remove(peerId);
 
   Future<int?> findActiveRemoteDesktopWindow(String peerId) async {
     for (final windowId in _remoteDesktopWindows) {
@@ -98,6 +90,9 @@ class RustDeskMultiWindowManager {
     int? sourceWindowId,
     String? sessionId,
     int? display,
+    String? password,
+    bool? isSharedPassword,
+    bool? forceRelay,
   }) async {
     for (final windowId in _remoteDesktopWindows) {
       if (!_activeWindows.contains(windowId)) continue;
@@ -120,6 +115,9 @@ class RustDeskMultiWindowManager {
       if (sessionId != null) 'session_id': sessionId,
       if (display != null) 'display': display,
       if (display != null) 'displays': [display],
+      if (password != null && password.isNotEmpty) 'password': password,
+      if (isSharedPassword != null) 'isSharedPassword': isSharedPassword,
+      if (forceRelay != null) 'forceRelay': forceRelay,
     };
     await _newSession(
       false,
