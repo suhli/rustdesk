@@ -501,4 +501,83 @@ void main() {
     );
     expect(closes, 1);
   });
+
+  test('DesktopFocusWindowFitter removes letterbox bars across DPI and toggles',
+      () {
+    const screen = Rect.fromLTWH(0, 0, 1920, 1040);
+
+    // 1. Initial fit on Windows 1.5x DPI with Win32 magic frame + tab bar.
+    const current = Rect.fromLTWH(100, 80, 1516, 909); // media 1000x600 @1.5x
+    final initial = DesktopFocusWindowFitter.computeTargetFrame(
+      remoteVisibleSize: const Size(800, 600),
+      currentFrame: current,
+      mediaSize: const Size(1000, 600),
+      visibleScreenFrame: screen,
+      frameScale: 1.5,
+      horizontalEdges: 2,
+      verticalEdges: 30, // 28px tab bar + 2px border
+      reason: DesktopFocusFitReason.initial,
+    )!;
+    // overheadW = 2*1.5 + 16 = 19, overheadH = 30*1.5 + 9 = 54
+    expect(initial.width, 819);
+    expect(initial.height, 654);
+
+    // Already fitted -> returns null (no resize loop).
+    expect(
+      DesktopFocusWindowFitter.computeTargetFrame(
+        remoteVisibleSize: const Size(800, 600),
+        currentFrame: initial,
+        mediaSize: Size((initial.width - 16) / 1.5, (initial.height - 9) / 1.5),
+        visibleScreenFrame: screen,
+        frameScale: 1.5,
+        horizontalEdges: 2,
+        verticalEdges: 30,
+        reason: DesktopFocusFitReason.userResize,
+      ),
+      isNull,
+    );
+
+    // 2. Collapsing toolbar removes 28px logical (42px physical) tab bar cleanly.
+    final collapsed = DesktopFocusWindowFitter.computeTargetFrame(
+      remoteVisibleSize: const Size(800, 600),
+      currentFrame: initial,
+      mediaSize: Size((initial.width - 16) / 1.5, (initial.height - 9) / 1.5),
+      visibleScreenFrame: screen,
+      frameScale: 1.5,
+      horizontalEdges: 2,
+      verticalEdges: 2,
+      reason: DesktopFocusFitReason.tabBarToggled,
+    )!;
+    expect(collapsed.width, 819);
+    expect(collapsed.height, 612);
+
+    // 3. Oversized remote window scales down inside screen while keeping aspect.
+    final clamped = DesktopFocusWindowFitter.computeTargetFrame(
+      remoteVisibleSize: const Size(2400, 1800),
+      currentFrame: const Rect.fromLTWH(50, 50, 1000, 700),
+      mediaSize: const Size(1000, 700),
+      visibleScreenFrame: screen,
+      frameScale: 1.0,
+      horizontalEdges: 2,
+      verticalEdges: 2,
+      reason: DesktopFocusFitReason.initial,
+    )!;
+    expect(clamped.height, lessThanOrEqualTo(screen.height));
+    expect((clamped.width - 2) / (clamped.height - 2), closeTo(4 / 3, 0.01));
+
+    // 4. Manual width resize snaps height to match aspect ratio.
+    final snapped = DesktopFocusWindowFitter.computeTargetFrame(
+      remoteVisibleSize: const Size(800, 600),
+      currentFrame: const Rect.fromLTWH(50, 50, 1002, 602),
+      mediaSize: const Size(1002, 602),
+      visibleScreenFrame: screen,
+      frameScale: 1.0,
+      horizontalEdges: 2,
+      verticalEdges: 2,
+      reason: DesktopFocusFitReason.userResize,
+      previousCanvasSize: const Size(800, 600),
+    )!;
+    expect(snapped.width, 1002);
+    expect(snapped.height, 752);
+  });
 }

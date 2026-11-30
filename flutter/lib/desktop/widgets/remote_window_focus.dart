@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:window_size/window_size.dart' as window_size;
 
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
@@ -154,10 +155,21 @@ class DesktopWindowFocusView extends StatelessWidget {
       final image = imageModel.image;
       final frameReady = useTextureRender ||
           (image != null && imageModel.mobileImageDisplay == curDisplay);
-      final geometry = !frameReady
+      final rawGeometry = !frameReady
           ? null
           : WindowFocusGeometry.create(
               chosen.rect, display, bounds.biggest, focus.fit);
+      final geometry = rawGeometry != null &&
+              focus.fit == WindowFocusFit.contain &&
+              (rawGeometry.viewport.width - rawGeometry.destination.width)
+                      .abs() <=
+                  2.0 &&
+              (rawGeometry.viewport.height - rawGeometry.destination.height)
+                      .abs() <=
+                  2.0
+          ? WindowFocusGeometry.create(
+              chosen.rect, display, bounds.biggest, WindowFocusFit.cover)
+          : rawGeometry;
       focus.ffi.canvasModel.windowFocus = geometry;
       if (geometry == null) {
         return fallback();
@@ -535,5 +547,305 @@ class DesktopFocusTitlebarDrag {
       _draggingLocalWindow = false;
       _endLocalDrag();
     }
+  }
+}
+
+enum DesktopFocusFitReason { initial, remoteChanged, tabBarToggled, userResize }
+
+class DesktopFocusWindowFitter {
+  DesktopFocusWindowFitter({
+    required this.ffi,
+    required this.focus,
+    required bool Function() isSelectedTab,
+  }) : _isSelectedTab = isSelectedTab;
+
+  final FFI ffi;
+  final RemoteWindowFocus focus;
+  final bool Function() _isSelectedTab;
+
+  Rect? _preFocusFrame;
+  bool _preFocusMaximized = false;
+  Size? _lastRemoteSize;
+  Size? _lastFittedCanvasSize;
+  bool? _lastHideTabBar;
+  Timer? _resizeDebounce;
+  bool _applying = false;
+  bool _disposed = false;
+
+  static Rect? computeTargetFrame({
+    required Size remoteVisibleSize,
+    required Rect currentFrame,
+    required Size mediaSize,
+    required Rect visibleScreenFrame,
+    required double frameScale,
+    required double horizontalEdges,
+    required double verticalEdges,
+    required DesktopFocusFitReason reason,
+    Size? previousCanvasSize,
+    double remoteDisplayScale = 1.0,
+  }) {
+    if (remoteVisibleSize.width <= 0 ||
+        remoteVisibleSize.height <= 0 ||
+        mediaSize.width <= 0 ||
+        mediaSize.height <= 0 ||
+        visibleScreenFrame.width <= 0 ||
+        visibleScreenFrame.height <= 0) {
+      return null;
+    }
+    final magicWidth = currentFrame.width - mediaSize.width * frameScale;
+    final magicHeight = currentFrame.height - mediaSize.height * frameScale;
+    if (magicWidth < -0.5 || magicHeight < -0.5) return null;
+
+    final overheadW = horizontalEdges * frameScale + magicWidth;
+    final overheadH = verticalEdges * frameScale + magicHeight;
+    final maxCanvasW = visibleScreenFrame.width - overheadW;
+    final maxCanvasH = visibleScreenFrame.height - overheadH;
+    if (maxCanvasW < 100 || maxCanvasH < 100) return null;
+
+    final aspect = remoteVisibleSize.width / remoteVisibleSize.height;
+    final curCanvasW = math.max(1.0, currentFrame.width - overheadW);
+    final curCanvasH = math.max(1.0, currentFrame.height - overheadH);
+
+    double canvasW;
+    double canvasH;
+    if (reason == DesktopFocusFitReason.initial ||
+        reason == DesktopFocusFitReason.remoteChanged) {
+      final remoteScale =
+          frameScale > 1.0 ? 1.0 : math.max(1.0, remoteDisplayScale);
+      final baseW = remoteVisibleSize.width / remoteScale;
+      final baseH = remoteVisibleSize.height / remoteScale;
+      final fit =
+          math.min(1.0, math.min(maxCanvasW / baseW, maxCanvasH / baseH));
+      canvasW = baseW * fit;
+      canvasH = baseH * fit;
+    } else if (reason == DesktopFocusFitReason.tabBarToggled) {
+      canvasW = math.min(curCanvasW, maxCanvasW);
+      canvasH = canvasW / aspect;
+      if (canvasH > maxCanvasH) {
+        canvasH = maxCanvasH;
+        canvasW = canvasH * aspect;
+      }
+    } else {
+      final prev = previousCanvasSize;
+      final widthDelta = prev == null ? 0.0 : (curCanvasW - prev.width).abs();
+      final heightDelta =
+          prev == null ? 0.0 : (curCanvasH - prev.height).abs();
+      if (heightDelta > widthDelta + 1.0) {
+        canvasH = math.min(curCanvasH, maxCanvasH);
+        canvasW = canvasH * aspect;
+        if (canvasW > maxCanvasW) {
+          canvasW = maxCanvasW;
+          canvasH = canvasW / aspect;
+        }
+      } else {
+        canvasW = math.min(curCanvasW, maxCanvasW);
+        canvasH = canvasW / aspect;
+        if (canvasH > maxCanvasH) {
+          canvasH = maxCanvasH;
+          canvasW = canvasH * aspect;
+        }
+      }
+    }
+
+    final minW = math.min(240.0 * frameScale, maxCanvasW);
+    final minH = math.min(160.0 * frameScale, maxCanvasH);
+    if (canvasW < minW || canvasH < minH) {
+      final up = math.max(minW / canvasW, minH / canvasH);
+      final maxUp = math.min(maxCanvasW / canvasW, maxCanvasH / canvasH);
+      final factor = math.min(up, maxUp);
+      if (factor > 1.0) {
+        canvasW *= factor;
+        canvasH *= factor;
+      }
+    }
+
+    final width = (canvasW + overheadW).roundToDouble();
+    final height = (canvasH + overheadH).roundToDouble();
+    if ((width - currentFrame.width).abs() <= 2.0 &&
+        (height - currentFrame.height).abs() <= 2.0) {
+      return null;
+    }
+
+    var left = currentFrame.left;
+    var top = currentFrame.top;
+    if (left + width > visibleScreenFrame.right) {
+      left = visibleScreenFrame.right - width;
+    }
+    if (top + height > visibleScreenFrame.bottom) {
+      top = visibleScreenFrame.bottom - height;
+    }
+    if (left < visibleScreenFrame.left) left = visibleScreenFrame.left;
+    if (top < visibleScreenFrame.top) top = visibleScreenFrame.top;
+    return Rect.fromLTWH(
+        left.roundToDouble(), top.roundToDouble(), width, height);
+  }
+
+  void onFocusOrChromeChanged() {
+    if (_disposed || !_isSelectedTab()) return;
+    final chosen = focus.selected;
+    if (chosen == null) {
+      _resizeDebounce?.cancel();
+      _lastRemoteSize = null;
+      _lastFittedCanvasSize = null;
+      _lastHideTabBar = null;
+      unawaited(_restorePreFocusFrame());
+      return;
+    }
+    if (chosen.minimized || focus.fit != WindowFocusFit.contain) return;
+    final display = ffi.ffiModel.rect;
+    if (display == null) return;
+    final visible = chosen.rect.intersect(display);
+    if (visible.isEmpty) return;
+
+    final remoteSize = visible.size;
+    final hideTabBar = stateGlobal.windowFocusHideTabBar.value;
+    final DesktopFocusFitReason? reason;
+    if (_lastRemoteSize == null) {
+      reason = DesktopFocusFitReason.initial;
+    } else if (_lastRemoteSize != remoteSize) {
+      reason = DesktopFocusFitReason.remoteChanged;
+    } else if (_lastHideTabBar != hideTabBar) {
+      reason = DesktopFocusFitReason.tabBarToggled;
+    } else {
+      reason = null;
+    }
+    _lastRemoteSize = remoteSize;
+    _lastHideTabBar = hideTabBar;
+    if (reason != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) unawaited(_applyFit(reason!));
+      });
+    }
+  }
+
+  void scheduleUserResizeSnap() {
+    if (_disposed || _applying || !_isSelectedTab()) return;
+    final chosen = focus.selected;
+    if (chosen == null ||
+        chosen.minimized ||
+        focus.fit != WindowFocusFit.contain ||
+        stateGlobal.fullscreen.isTrue ||
+        stateGlobal.isMaximized.isTrue) {
+      return;
+    }
+    _resizeDebounce?.cancel();
+    _resizeDebounce = Timer(const Duration(milliseconds: 180), () {
+      if (!_disposed) {
+        unawaited(_applyFit(DesktopFocusFitReason.userResize));
+      }
+    });
+  }
+
+  Future<void> _applyFit(DesktopFocusFitReason reason) async {
+    if (_disposed || _applying || !_isSelectedTab()) return;
+    final chosen = focus.selected;
+    if (chosen == null ||
+        chosen.minimized ||
+        focus.fit != WindowFocusFit.contain ||
+        stateGlobal.fullscreen.isTrue) {
+      return;
+    }
+    final display = ffi.ffiModel.rect;
+    if (display == null) return;
+    final visible = chosen.rect.intersect(display);
+    if (visible.isEmpty) return;
+
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final view = views.first;
+    final wc = WindowController.fromWindowId(stateGlobal.windowId);
+
+    _applying = true;
+    try {
+      final isMaximized = await wc.isMaximized();
+      if (_disposed) return;
+      if (isMaximized) {
+        if (reason != DesktopFocusFitReason.initial) return;
+        if (_preFocusFrame == null) {
+          _preFocusMaximized = true;
+        }
+        await wc.unmaximize();
+        stateGlobal.setMaximized(false);
+        await Future.delayed(const Duration(milliseconds: 120));
+        if (_disposed || focus.selected == null) return;
+      }
+
+      final screen = (await window_size.getWindowInfo()).screen;
+      if (_disposed || screen == null) return;
+      final currentFrame = await wc.getFrame();
+      if (_disposed || focus.selected == null) return;
+
+      if (_preFocusFrame == null && !_preFocusMaximized) {
+        _preFocusFrame = currentFrame;
+      }
+
+      final frameScale = isWindows ? screen.scaleFactor : 1.0;
+      final mediaSize = MediaQueryData.fromView(view).size;
+      final horizontalEdges = CanvasModel.leftToEdge + CanvasModel.rightToEdge;
+      final verticalEdges = CanvasModel.topToEdge + CanvasModel.bottomToEdge;
+      final pi = ffi.ffiModel.pi;
+      final target = computeTargetFrame(
+        remoteVisibleSize: visible.size,
+        currentFrame: currentFrame,
+        mediaSize: mediaSize,
+        visibleScreenFrame: screen.visibleFrame,
+        frameScale: frameScale,
+        horizontalEdges: horizontalEdges,
+        verticalEdges: verticalEdges,
+        reason: reason,
+        previousCanvasSize: _lastFittedCanvasSize,
+        remoteDisplayScale: pi.scaleOfDisplay(pi.currentDisplay),
+      );
+      final magicW = currentFrame.width - mediaSize.width * frameScale;
+      final magicH = currentFrame.height - mediaSize.height * frameScale;
+      final overheadW = horizontalEdges * frameScale + magicW;
+      final overheadH = verticalEdges * frameScale + magicH;
+      if (target != null) {
+        await wc.setFrame(target);
+        _lastFittedCanvasSize = Size(
+          math.max(1.0, target.width - overheadW),
+          math.max(1.0, target.height - overheadH),
+        );
+      } else {
+        _lastFittedCanvasSize = Size(
+          math.max(1.0, currentFrame.width - overheadW),
+          math.max(1.0, currentFrame.height - overheadH),
+        );
+      }
+    } catch (e) {
+      debugPrint('Desktop focus window auto-fit failed: $e');
+    } finally {
+      _applying = false;
+    }
+  }
+
+  Future<void> _restorePreFocusFrame() async {
+    final savedFrame = _preFocusFrame;
+    final wasMaximized = _preFocusMaximized;
+    _preFocusFrame = null;
+    _preFocusMaximized = false;
+    if (_disposed ||
+        stateGlobal.fullscreen.isTrue ||
+        (savedFrame == null && !wasMaximized)) {
+      return;
+    }
+    try {
+      final wc = WindowController.fromWindowId(stateGlobal.windowId);
+      if (wasMaximized) {
+        await wc.maximize();
+        stateGlobal.setMaximized(true);
+      } else if (savedFrame != null) {
+        await wc.setFrame(savedFrame);
+      }
+    } catch (e) {
+      debugPrint('Desktop focus window restore failed: $e');
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _resizeDebounce?.cancel();
+    _preFocusFrame = null;
+    _preFocusMaximized = false;
   }
 }

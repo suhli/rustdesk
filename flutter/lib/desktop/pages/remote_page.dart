@@ -137,6 +137,7 @@ class _RemotePageState extends State<RemotePage>
   MobileVideoQuality? _videoQuality;
   RemoteWindowFocus? _windowFocus;
   DesktopFocusTitlebarDrag? _focusTitlebarDrag;
+  DesktopFocusWindowFitter? _focusWindowFitter;
   StreamSubscription<DesktopTabState>? _windowFocusTabSubscription;
   Worker? _windowFocusCollapseWorker;
   Worker? _waylandKeyboardModeWorker;
@@ -162,6 +163,7 @@ class _RemotePageState extends State<RemotePage>
         widget.toolbarState.collapse.isTrue;
     if (!immersive) _focusTitlebarDrag?.reset();
     stateGlobal.setWindowFocusHideTabBar(immersive);
+    _focusWindowFitter?.onFocusOrChromeChanged();
   }
 
   void _initStates(String id) {
@@ -184,6 +186,11 @@ class _RemotePageState extends State<RemotePage>
         isEnabled: () =>
             widget.toolbarState.collapse.isTrue &&
             stateGlobal.fullscreen.isFalse,
+      );
+      _focusWindowFitter = DesktopFocusWindowFitter(
+        ffi: _ffi,
+        focus: _windowFocus!,
+        isSelectedTab: () => _isSelectedTab,
       );
       _windowFocus!.addListener(_syncWindowFocusTabBar);
       _windowFocusTabSubscription =
@@ -630,6 +637,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowResize() {
     super.onWindowResize();
+    _focusWindowFitter?.scheduleUserResizeSnap();
     // Update pointer lock center when window is resized
     _updatePointerLockCenterIfNeeded();
   }
@@ -720,6 +728,7 @@ class _RemotePageState extends State<RemotePage>
     _windowFocusCollapseWorker?.dispose();
     _windowFocusTabSubscription?.cancel();
     _windowFocus?.removeListener(_syncWindowFocusTabBar);
+    _focusWindowFitter?.dispose();
     _focusTitlebarDrag?.reset();
     if (_windowFocus?.selected != null) {
       stateGlobal.setWindowFocusHideTabBar(false);
