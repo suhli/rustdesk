@@ -21,6 +21,7 @@ import 'package:uuid/uuid.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
+  final sentPointers = <Map<String, dynamic>>[];
 
   @override
   String translate(
@@ -39,7 +40,9 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   Future<void> sessionSendPointer(
-      {required UuidValue sessionId, required String msg, dynamic hint}) async {}
+      {required UuidValue sessionId, required String msg, dynamic hint}) async {
+    sentPointers.add(jsonDecode(msg) as Map<String, dynamic>);
+  }
 }
 
 class _Peer extends Fake with ChangeNotifier implements FfiModel {
@@ -579,5 +582,55 @@ void main() {
     )!;
     expect(snapped.width, 1002);
     expect(snapped.height, 752);
+  });
+
+  test('focus activation, tiling message, and multi-display matching', () async {
+    final peer = _Peer();
+    final session = _Session(peer);
+    final focus = RemoteWindowFocus(session, onCrop: (_) {});
+    addTearDown(focus.dispose);
+
+    const window = RemoteAppWindow(
+      '10:20',
+      'Browser',
+      'chrome.exe',
+      Rect.fromLTWH(2000, 100, 800, 600),
+    );
+    expect(RemoteAppWindow.parse(window.toJson())?.id, '10:20');
+    expect(
+      findDisplayIndexForRemoteWindow(
+        window,
+        const [
+          Rect.fromLTWH(0, 0, 1920, 1080),
+          Rect.fromLTWH(1920, 0, 1920, 1080),
+        ],
+      ),
+      1,
+    );
+
+    focus.selectWindow('10:20',
+        initial: const RemoteAppWindow(
+          '10:20',
+          'Browser',
+          'chrome.exe',
+          Rect.fromLTWH(100, 100, 800, 600),
+        ));
+    await focus.activateSelected();
+    await focus.tileWindows(
+      ['10:20', '30:40'],
+      const Rect.fromLTWH(0, 0, 1920, 1080),
+    );
+
+    expect(
+      binding.sentPointers
+          .where((e) => e['k'] == 'activate-remote-window' && e['v'] == '10:20')
+          .length,
+      2,
+    );
+    final tile = binding.sentPointers
+        .firstWhere((e) => e['k'] == 'tile-remote-windows');
+    expect(tile['v']['ids'], ['10:20', '30:40']);
+    expect(tile['v']['width'], 1920);
+    expect(tile['v']['height'], 1080);
   });
 }

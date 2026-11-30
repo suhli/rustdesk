@@ -1017,7 +1017,41 @@ class _WindowFocusMenuButton extends StatelessWidget {
             if (active) {
               focus.clear();
             } else {
-              unawaited(focus.pick(context));
+              unawaited(focus.pick(
+                context,
+                onOpenInNewWindow: isDesktop && !isWeb
+                    ? (window) {
+                        final pi = ffi.ffiModel.pi;
+                        var display = pi.currentDisplay;
+                        var largest = 0.0;
+                        if (!window.minimized) {
+                          for (var i = 0; i < pi.displays.length; i++) {
+                            final rect = pi.getDisplayRect(i);
+                            if (rect == null) continue;
+                            final area = window.rect.intersect(rect);
+                            if (area.isEmpty) continue;
+                            final px = area.width * area.height;
+                            if (px > largest) {
+                              largest = px;
+                              display = i;
+                            }
+                          }
+                        }
+                        if (display == kAllDisplayValue) display = 0;
+                        unawaited(DesktopMultiWindow.invokeMethod(
+                          kMainWindowId,
+                          kWindowEventOpenFocusWindow,
+                          jsonEncode({
+                            'peer_id': ffi.id,
+                            'focus_window_id': window.id,
+                            'focus_window': window.toJson(),
+                            'source_window_id': stateGlobal.windowId,
+                            'display': display,
+                          }),
+                        ));
+                      }
+                    : null,
+              ));
             }
           },
           color: active ? _ToolbarTheme.blueColor : _ToolbarTheme.inactiveColor,

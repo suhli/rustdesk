@@ -81,6 +81,11 @@ const String kWindowEventSetFullscreen = "set_fullscreen";
 const String kWindowEventMoveTabToNewWindow = "move_tab_to_new_window";
 const String kWindowEventGetCachedSessionData = "get_cached_session_data";
 const String kWindowEventOpenMonitorSession = "open_monitor_session";
+const String kWindowEventOpenFocusWindow = "open_focus_window";
+const String kWindowEventActiveFocusWindow = "active_focus_window";
+const String kWindowEventFocusWindowChanged = "focus_window_changed";
+const String kWindowEventTileFocusedWindows = "tile_focused_windows";
+const String kWindowEventQueryRemoteWindows = "query_remote_windows";
 
 const String kOptionViewStyle = "view_style";
 const String kOptionScrollStyle = "scroll_style";

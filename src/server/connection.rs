@@ -4117,6 +4117,10 @@ impl Connection {
                     Some(misc::Union::ActivateRemoteWindow(id)) => {
                         self.activate_remote_window(id).await;
                     }
+                    #[cfg(windows)]
+                    Some(misc::Union::TileRemoteWindows(req)) => {
+                        self.tile_remote_windows(req).await;
+                    }
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
@@ -5381,6 +5385,47 @@ impl Connection {
                     "Window activation task failed: {error}"
                 );
             }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn tile_remote_windows(&mut self, req: TileRemoteWindows) {
+        if !self.is_remote()
+            || !self.peer_keyboard_enabled()
+            || !self.remote_windows.accept_tile()
+        {
+            return;
+        }
+        let ids = req.ids;
+        let display_rect = (
+            req.display_x,
+            req.display_y,
+            req.display_width,
+            req.display_height,
+        );
+        match tokio::task::spawn_blocking(move || {
+            let moved = crate::platform::windows_focus::tile(&ids, display_rect);
+            if moved {
+                Some(crate::platform::windows_focus::snapshot())
+            } else {
+                None
+            }
+        })
+        .await
+        {
+            Ok(Some(snapshot)) => {
+                let mut misc = Misc::new();
+                misc.set_remote_windows(snapshot);
+                let mut message = Message::new();
+                message.set_misc(misc);
+                self.send(message).await;
+            }
+            Ok(None) => {}
+            Err(error) => hbb_common::throttled_log!(
+                std::time::Duration::from_secs(5),
+                warn,
+                "Window tiling task failed: {error}"
+            ),
         }
     }
 

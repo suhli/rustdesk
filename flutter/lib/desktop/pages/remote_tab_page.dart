@@ -12,6 +12,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/mobile/widgets/remote_window_focus.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
@@ -59,6 +60,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     final tabWindowId = params['tab_window_id'];
     final display = params['display'];
     final displays = params['displays'];
+    final focusWindowId = params['focus_window_id'] as String?;
+    final focusWindow = RemoteAppWindow.parse(params['focus_window']);
     final screenRect = parseParamScreenRect(params);
     _isScreenRectSet = screenRect != null;
     _display = display as int?;
@@ -103,6 +106,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: params['switch_uuid'],
           forceRelay: params['forceRelay'],
           isSharedPassword: params['isSharedPassword'],
+          initialFocusWindowId: focusWindowId,
+          initialFocusWindow: focusWindow,
         ),
       ));
       _update_remote_count();
@@ -435,6 +440,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       final tabWindowId = args['tab_window_id'];
       final display = args['display'];
       final displays = args['displays'];
+      final focusWindowId = args['focus_window_id'] as String?;
+      final focusWindow = RemoteAppWindow.parse(args['focus_window']);
       final screenRect = parseParamScreenRect(args);
       final prePeerCount = tabController.length;
       Future.delayed(Duration.zero, () async {
@@ -477,6 +484,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: switchUuid,
           forceRelay: args['forceRelay'],
           isSharedPassword: args['isSharedPassword'],
+          initialFocusWindowId: focusWindowId,
+          initialFocusWindow: focusWindow,
         ),
       ));
     } else if (call.method == kWindowDisableGrabKeyboard) {
@@ -500,6 +509,93 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         windowOnTop(windowId());
       }
       return jumpOk;
+    } else if (call.method == kWindowEventActiveFocusWindow) {
+      final args = jsonDecode(call.arguments) as Map<String, dynamic>;
+      final id = args['id'];
+      final focusWindowId = args['focus_window_id'];
+      for (var i = 0; i < tabController.state.value.tabs.length; i++) {
+        final tab = tabController.state.value.tabs[i];
+        if (tab.key != id) continue;
+        final page = tab.page;
+        if (page is RemotePage &&
+            page.windowFocus?.selected?.id == focusWindowId) {
+          tabController.jumpTo(i, callOnSelected: true);
+          windowOnTop(windowId());
+          unawaited(page.windowFocus?.activateSelected());
+          return true;
+        }
+      }
+      return false;
+    } else if (call.method == kWindowEventQueryRemoteWindows) {
+      final peerId = call.arguments as String;
+      for (final tab in tabController.state.value.tabs) {
+        if (tab.key != peerId || tab.page is! RemotePage) continue;
+        final page = tab.page as RemotePage;
+        final focus = page.windowFocus;
+        final ffi = page.ffi;
+        final peerSupports =
+            ffi.ffiModel.pi.platformAdditions['remote_window_focus'] == true;
+        final keyboard = ffi.ffiModel.keyboard;
+        if (focus == null || !focus.supported) {
+          return jsonEncode({
+            'supported': false,
+            'peerSupportsFocus': peerSupports,
+            'keyboard': keyboard,
+            'display': ffi.ffiModel.pi.currentDisplay,
+            'displays': ffi.ffiModel.pi.displays
+                .map((d) => {
+                      'x': d.x,
+                      'y': d.y,
+                      'width': d.width,
+                      'height': d.height,
+                    })
+                .toList(),
+            'windows': const [],
+          });
+        }
+        final windows = await focus.fetchWindowsOnce() ?? const [];
+        return jsonEncode({
+          'supported': true,
+          'peerSupportsFocus': peerSupports,
+          'keyboard': keyboard,
+          'display': ffi.ffiModel.pi.currentDisplay,
+          'displays': ffi.ffiModel.pi.displays
+              .map((d) => {
+                    'x': d.x,
+                    'y': d.y,
+                    'width': d.width,
+                    'height': d.height,
+                  })
+              .toList(),
+          'windows': windows.map((w) => w.toJson()).toList(),
+        });
+      }
+      return null;
+    } else if (call.method == kWindowEventTileFocusedWindows) {
+      final args = jsonDecode(call.arguments) as Map<String, dynamic>;
+      final peerId = args['id'] as String?;
+      final ids = (args['ids'] as List?)?.whereType<String>().toList() ?? [];
+      final x = args['x'];
+      final y = args['y'];
+      final width = args['width'];
+      final height = args['height'];
+      if (peerId != null &&
+          ids.length >= 2 &&
+          x is num &&
+          y is num &&
+          width is num &&
+          height is num) {
+        for (final tab in tabController.state.value.tabs) {
+          if (tab.key != peerId || tab.page is! RemotePage) continue;
+          final page = tab.page as RemotePage;
+          await page.windowFocus?.tileWindows(
+            ids,
+            Rect.fromLTWH(
+                x.toDouble(), y.toDouble(), width.toDouble(), height.toDouble()),
+          );
+          break;
+        }
+      }
     } else if (call.method == kWindowEventGetRemoteList) {
       return tabController.state.value.tabs
           .map((e) => e.key)

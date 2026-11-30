@@ -1218,6 +1218,36 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(message));
     }
 
+    #[cfg(all(
+        feature = "flutter",
+        any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "windows",
+            target_os = "macos"
+        )
+    ))]
+    pub(crate) fn tile_remote_windows(
+        &self,
+        ids: Vec<String>,
+        display_x: i32,
+        display_y: i32,
+        display_width: u32,
+        display_height: u32,
+    ) {
+        let mut req = TileRemoteWindows::new();
+        req.ids = ids;
+        req.display_x = display_x;
+        req.display_y = display_y;
+        req.display_width = display_width;
+        req.display_height = display_height;
+        let mut misc = Misc::new();
+        misc.set_tile_remote_windows(req);
+        let mut message = Message::new();
+        message.set_misc(misc);
+        self.send(Data::Message(message));
+    }
+
     pub fn send_touch_pan_event(
         &self,
         event: &str,

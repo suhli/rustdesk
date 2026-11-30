@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:math' as math;
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -16,7 +18,7 @@ import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
-import 'dart:math' as math;
+import '../../desktop/widgets/remote_window_focus.dart';
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
     Function(BuildContext);
@@ -600,6 +602,10 @@ abstract class BasePeerCard extends StatelessWidget {
       menuItems.add(_rdpAction(context, peer.id));
     }
     menuItems.add(MenuEntryDivider<String>());
+    if (desktopSupportsWindowFocusAndEnhancement &&
+        peer.platform == kPeerPlatformWindows) {
+      menuItems.add(_focusRemoteWindowAction(context));
+    }
     menuItems.add(_requestApprovalAction(context));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
@@ -636,6 +642,39 @@ abstract class BasePeerCard extends StatelessWidget {
           isTerminal: isTerminal || isTerminalRunAsAdmin,
           loginMethod: loginMethod,
         );
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  MenuEntryBase<String> _focusRemoteWindowAction(BuildContext context) {
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text(
+        translate('Focus a remote window'),
+        style: style,
+      ),
+      proc: () {
+        var password = '';
+        var isSharedPassword = false;
+        if (tab == PeerTabIndex.ab && !gFFI.abModel.current.isPersonal()) {
+          if (peer.password.isNotEmpty) {
+            password = peer.password;
+            isSharedPassword = true;
+          } else {
+            final abPassword = gFFI.abModel.getdefaultSharedPassword();
+            if (abPassword != null) {
+              password = abPassword;
+              isSharedPassword = true;
+            }
+          }
+        }
+        unawaited(showPreSessionWindowFocusPicker(
+          context,
+          peerId: peer.id,
+          password: password,
+          isSharedPassword: isSharedPassword,
+        ));
       },
       padding: menuPadding,
       dismissOnClicked: true,

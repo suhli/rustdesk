@@ -21,6 +21,17 @@ class RemoteAppWindow {
   final Rect rect;
   final bool minimized;
 
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'app': app,
+        'x': rect.left.round(),
+        'y': rect.top.round(),
+        'width': minimized ? 0 : rect.width.round(),
+        'height': minimized ? 0 : rect.height.round(),
+        'minimized': minimized,
+      };
+
   static RemoteAppWindow? parse(Object? value) {
     if (value is! Map) return null;
     final id = value['id'], title = value['title'], app = value['app'];
@@ -59,6 +70,8 @@ class RemoteWindowFocus extends ChangeNotifier {
   final String _fitOptionKey;
   List<RemoteAppWindow>? _windows;
   RemoteAppWindow? selected;
+  String? _pendingSelectId;
+  Completer<List<RemoteAppWindow>>? _pendingFetch;
   WindowFocusFit fit = WindowFocusFit.contain;
   bool _picking = false;
   bool _disposed = false;
@@ -73,7 +86,75 @@ class RemoteWindowFocus extends ChangeNotifier {
       ffi.ffiModel.keyboard &&
       _peerSupportsWindowFocus;
 
-  Future<void> pick(BuildContext context) async {
+  Future<void> activateSelected() async {
+    final chosen = selected;
+    if (_disposed || chosen == null || !supported) return;
+    await _activate(chosen.id);
+  }
+
+  void selectWindow(String id, {RemoteAppWindow? initial}) {
+    if (_disposed || !supported) return;
+    fit = WindowFocusFit.values.firstWhere(
+      (fit) => fit.name == bind.getLocalFlutterOption(k: _fitOptionKey),
+      orElse: () => WindowFocusFit.contain,
+    );
+    unawaited(_activate(id));
+    if (initial != null) {
+      _pendingSelectId = null;
+      _select(initial);
+    } else {
+      _pendingSelectId = id;
+    }
+    _updatePolling();
+  }
+
+  Future<List<RemoteAppWindow>?> fetchWindowsOnce(
+      {Duration timeout = const Duration(seconds: 5)}) async {
+    if (_disposed || !supported) return null;
+    final completer = Completer<List<RemoteAppWindow>>();
+    _pendingFetch = completer;
+    final hadListener = _poll != null;
+    if (!hadListener) {
+      ffi.ffiModel.onRemoteWindows = _receive;
+    }
+    unawaited(_request());
+    try {
+      return await completer.future.timeout(timeout);
+    } catch (_) {
+      return _windows;
+    } finally {
+      if (identical(_pendingFetch, completer)) {
+        _pendingFetch = null;
+      }
+      if (!hadListener && _poll == null && !_disposed) {
+        ffi.ffiModel.onRemoteWindows = null;
+      }
+    }
+  }
+
+  Future<void> tileWindows(List<String> ids, Rect displayRect) async {
+    if (_disposed || !supported || ids.length < 2) return;
+    try {
+      await bind.sessionSendPointer(
+        sessionId: ffi.sessionId,
+        msg: jsonEncode({
+          'k': 'tile-remote-windows',
+          'v': {
+            'ids': ids,
+            'x': displayRect.left.round(),
+            'y': displayRect.top.round(),
+            'width': displayRect.width.round(),
+            'height': displayRect.height.round(),
+          },
+        }),
+      );
+    } catch (error) {
+      debugPrint('Remote window tiling request failed: $error');
+    }
+  }
+
+  Future<void> pick(BuildContext context,
+      {ValueChanged<RemoteAppWindow>? onOpenInNewWindow}) async {
     if (_disposed || _picking || !ffi.ffiModel.isPeerWindows) return;
     if (!supported) {
       await showDialog<void>(
@@ -129,6 +210,18 @@ class RemoteWindowFocus extends ChangeNotifier {
                                       ? null
                                       : Text(window.app),
                                   selected: selected?.id == window.id,
+                                  trailing: onOpenInNewWindow == null
+                                      ? null
+                                      : IconButton(
+                                          icon: const Icon(Icons.open_in_new,
+                                              size: 18),
+                                          tooltip:
+                                              translate('Open in new window'),
+                                          onPressed: () {
+                                            Navigator.pop(dialogContext);
+                                            onOpenInNewWindow(window);
+                                          },
+                                        ),
                                   onTap: () =>
                                       Navigator.pop(dialogContext, window),
                                 );
@@ -151,7 +244,7 @@ class RemoteWindowFocus extends ChangeNotifier {
   }
 
   void _updatePolling() {
-    if (_picking || selected != null) {
+    if (_picking || selected != null || _pendingSelectId != null) {
       if (_poll == null) {
         ffi.ffiModel.onRemoteWindows = _receive;
         ffi.ffiModel.addListener(_displayChanged);
@@ -201,6 +294,20 @@ class RemoteWindowFocus extends ChangeNotifier {
     } on FormatException catch (error) {
       debugPrint('Invalid remote window list: ${error.message}');
       return;
+    }
+    final pendingFetch = _pendingFetch;
+    if (pendingFetch != null && !pendingFetch.isCompleted) {
+      pendingFetch.complete(List<RemoteAppWindow>.of(_windows!));
+    }
+    final pendingId = _pendingSelectId;
+    if (pendingId != null && selected == null) {
+      for (final window in _windows!) {
+        if (window.id == pendingId) {
+          _pendingSelectId = null;
+          _select(window);
+          return;
+        }
+      }
     }
     final selection = selected;
     if (selection != null) {
@@ -288,6 +395,7 @@ class RemoteWindowFocus extends ChangeNotifier {
 
   void clear() {
     selected = null;
+    _pendingSelectId = null;
     ffi.canvasModel.windowFocus = null;
     _displayChanged();
     _updatePolling();
@@ -299,6 +407,8 @@ class RemoteWindowFocus extends ChangeNotifier {
     _disposed = true;
     _picking = false;
     selected = null;
+    _pendingSelectId = null;
+    _pendingFetch = null;
     ffi.canvasModel.windowFocus = null;
     _updatePolling();
     super.dispose();

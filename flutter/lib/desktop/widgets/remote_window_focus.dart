@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -10,13 +11,16 @@ import 'package:provider/provider.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../../common.dart';
+import '../../common/shared_state.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../mobile/widgets/mobile_video_quality.dart';
 import '../../mobile/widgets/remote_window_focus.dart';
 import '../../models/model.dart';
+import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
 import '../../models/window_focus_geometry.dart';
+import '../../utils/multi_window_manager.dart';
 import 'tabbar_widget.dart' show toggleMaximize;
 
 const desktopVideoQualityOption = 'desktop-video-quality';
@@ -847,5 +851,338 @@ class DesktopFocusWindowFitter {
     _resizeDebounce?.cancel();
     _preFocusFrame = null;
     _preFocusMaximized = false;
+  }
+}
+
+int findDisplayIndexForRemoteWindow(
+  RemoteAppWindow window,
+  List<Rect> displayRects, {
+  int fallbackDisplay = 0,
+}) {
+  if (window.minimized || displayRects.isEmpty) {
+    return fallbackDisplay == kAllDisplayValue ? 0 : fallbackDisplay;
+  }
+  var bestIndex = fallbackDisplay == kAllDisplayValue ? 0 : fallbackDisplay;
+  var largest = 0.0;
+  for (var i = 0; i < displayRects.length; i++) {
+    final area = window.rect.intersect(displayRects[i]);
+    if (area.isEmpty) continue;
+    final px = area.width * area.height;
+    if (px > largest) {
+      largest = px;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+Future<void> showPreSessionWindowFocusPicker(
+  BuildContext context, {
+  required String peerId,
+  String password = '',
+  bool isSharedPassword = false,
+  bool? forceRelay,
+}) async {
+  if (!desktopSupportsWindowFocusAndEnhancement) return;
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    builder: (dialogContext) => _PreSessionWindowFocusDialog(
+      peerId: peerId,
+      password: password,
+      isSharedPassword: isSharedPassword,
+      forceRelay: forceRelay,
+    ),
+  );
+}
+
+class _PreSessionWindowFocusDialog extends StatefulWidget {
+  const _PreSessionWindowFocusDialog({
+    required this.peerId,
+    required this.password,
+    required this.isSharedPassword,
+    this.forceRelay,
+  });
+
+  final String peerId;
+  final String password;
+  final bool isSharedPassword;
+  final bool? forceRelay;
+
+  @override
+  State<_PreSessionWindowFocusDialog> createState() =>
+      _PreSessionWindowFocusDialogState();
+}
+
+class _PreSessionWindowFocusDialogState
+    extends State<_PreSessionWindowFocusDialog> {
+  List<RemoteAppWindow>? _windows;
+  String? _statusMessage;
+  int? _existingWindowId;
+  int _existingDisplay = 0;
+  List<Rect> _existingDisplays = const [];
+  FFI? _tempFfi;
+  bool _ownsSharedStates = false;
+  bool _handedOff = false;
+  Worker? _piWorker;
+  Timer? _retryTimer;
+  Timer? _closedWatch;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadWindows());
+  }
+
+  Future<void> _loadWindows() async {
+    final activeWindowId =
+        await rustDeskWinManager.findActiveRemoteDesktopWindow(widget.peerId);
+    if (!mounted) return;
+    if (activeWindowId != null) {
+      await _loadFromExistingWindow(activeWindowId);
+      return;
+    }
+    await _loadViaTemporarySession();
+  }
+
+  Future<void> _loadFromExistingWindow(int activeWindowId) async {
+    try {
+      final raw = await DesktopMultiWindow.invokeMethod(
+        activeWindowId,
+        kWindowEventQueryRemoteWindows,
+        widget.peerId,
+      );
+      if (!mounted) return;
+      if (raw is! String) {
+        await _loadViaTemporarySession();
+        return;
+      }
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final supported = data['supported'] == true;
+      final peerSupports = data['peerSupportsFocus'] == true;
+      if (!supported) {
+        setState(() {
+          _statusMessage = translate(peerSupports
+              ? 'window_focus_keyboard_permission_tip'
+              : 'window_focus_peer_upgrade_tip');
+        });
+        return;
+      }
+      final displayList = (data['displays'] as List? ?? const [])
+          .whereType<Map>()
+          .map((d) => Rect.fromLTWH(
+                (d['x'] as num? ?? 0).toDouble(),
+                (d['y'] as num? ?? 0).toDouble(),
+                (d['width'] as num? ?? 0).toDouble(),
+                (d['height'] as num? ?? 0).toDouble(),
+              ))
+          .toList();
+      final windows = (data['windows'] as List? ?? const [])
+          .map(RemoteAppWindow.parse)
+          .whereType<RemoteAppWindow>()
+          .toList();
+      setState(() {
+        _existingWindowId = activeWindowId;
+        _existingDisplay = (data['display'] as int?) ?? 0;
+        _existingDisplays = displayList;
+        _windows = windows;
+      });
+    } catch (e) {
+      debugPrint('Failed to query remote windows from existing session: $e');
+      if (mounted) {
+        await _loadViaTemporarySession();
+      }
+    }
+  }
+
+  Future<void> _loadViaTemporarySession() async {
+    initSharedStates(widget.peerId);
+    _ownsSharedStates = true;
+    final ffi = FFI(null);
+    _tempFfi = ffi;
+    ffi.ffiModel.updateEventListener(ffi.sessionId, widget.peerId);
+    ffi.ffiModel.onRemoteWindows = _onTempRemoteWindows;
+    _piWorker = ever(ffi.ffiModel.pi.isSet, (bool isSet) {
+      if (isSet) _onTempPeerReady(ffi);
+    });
+    _closedWatch = Timer.periodic(const Duration(milliseconds: 300), (timer) {
+      if (!mounted || _handedOff) {
+        timer.cancel();
+        return;
+      }
+      if (ffi.closed && _windows == null && _statusMessage == null) {
+        timer.cancel();
+        if (mounted) Navigator.of(context).maybePop();
+      }
+    });
+    ffi.start(
+      widget.peerId,
+      password: widget.password,
+      isSharedPassword: widget.isSharedPassword,
+      forceRelay: widget.forceRelay,
+    );
+    if (ffi.ffiModel.pi.isSet.value) {
+      _onTempPeerReady(ffi);
+    }
+  }
+
+  void _onTempPeerReady(FFI ffi) {
+    if (!mounted || _handedOff || _windows != null || _statusMessage != null) {
+      return;
+    }
+    final peerSupports =
+        ffi.ffiModel.pi.platformAdditions['remote_window_focus'] == true;
+    final supported =
+        ffi.ffiModel.isPeerWindows && ffi.ffiModel.keyboard && peerSupports;
+    if (!supported) {
+      setState(() {
+        _statusMessage = translate(peerSupports
+            ? 'window_focus_keyboard_permission_tip'
+            : 'window_focus_peer_upgrade_tip');
+      });
+      unawaited(_cleanupTempSession(closeSession: true));
+      return;
+    }
+    unawaited(_requestTempWindows(ffi));
+    _retryTimer?.cancel();
+    _retryTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || _handedOff || _windows != null || ffi.closed) {
+        timer.cancel();
+        return;
+      }
+      unawaited(_requestTempWindows(ffi));
+    });
+  }
+
+  Future<void> _requestTempWindows(FFI ffi) async {
+    try {
+      await bind.sessionSendPointer(
+        sessionId: ffi.sessionId,
+        msg: '{"k":"remote-windows","v":{}}',
+      );
+    } catch (error) {
+      debugPrint('Pre-session remote window list request failed: $error');
+    }
+  }
+
+  void _onTempRemoteWindows(String data) {
+    if (!mounted || _handedOff) return;
+    try {
+      final snapshot = jsonDecode(data);
+      if (snapshot is! List) return;
+      final parsed = snapshot
+          .map(RemoteAppWindow.parse)
+          .whereType<RemoteAppWindow>()
+          .toList();
+      _retryTimer?.cancel();
+      setState(() {
+        _windows = parsed;
+      });
+    } on FormatException catch (error) {
+      debugPrint('Invalid pre-session remote window list: ${error.message}');
+    }
+  }
+
+  Future<void> _openWindow(RemoteAppWindow window) async {
+    if (_existingWindowId != null) {
+      final display = findDisplayIndexForRemoteWindow(
+        window,
+        _existingDisplays,
+        fallbackDisplay: _existingDisplay,
+      );
+      if (mounted) Navigator.of(context).pop();
+      await rustDeskWinManager.openFocusWindow(
+        peerId: widget.peerId,
+        focusWindowId: window.id,
+        focusWindowJson: window.toJson(),
+        sourceWindowId: _existingWindowId,
+        display: display,
+      );
+      return;
+    }
+    final ffi = _tempFfi;
+    if (ffi == null) return;
+    _handedOff = true;
+    final handoffSessionId = ffi.sessionId.toString();
+    rustDeskWinManager.cacheHandoffPeerData(
+      widget.peerId,
+      ffi.ffiModel.cachedPeerData.toString(),
+    );
+    if (mounted) Navigator.of(context).pop();
+    await _cleanupTempSession(closeSession: false);
+    await rustDeskWinManager.openFocusWindow(
+      peerId: widget.peerId,
+      focusWindowId: window.id,
+      focusWindowJson: window.toJson(),
+      sourceWindowId: kMainWindowId,
+      sessionId: handoffSessionId,
+    );
+  }
+
+  Future<void> _cleanupTempSession({required bool closeSession}) async {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _closedWatch?.cancel();
+    _closedWatch = null;
+    _piWorker?.dispose();
+    _piWorker = null;
+    final ffi = _tempFfi;
+    _tempFfi = null;
+    if (ffi != null) {
+      ffi.ffiModel.onRemoteWindows = null;
+      ffi.dialogManager.dismissAll();
+      await ffi.textureModel.onRemotePageDispose(closeSession);
+      await ffi.close(closeSession: closeSession);
+    }
+    if (_ownsSharedStates) {
+      _ownsSharedStates = false;
+      removeSharedStates(widget.peerId);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (!_handedOff) {
+      unawaited(_cleanupTempSession(closeSession: true));
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final windows = _windows;
+    final status = _statusMessage;
+    return AlertDialog(
+      title: Text(translate('Focus a remote window')),
+      content: SizedBox(
+        width: 420,
+        height: 290,
+        child: status != null
+            ? Center(child: Text(status))
+            : windows == null
+                ? const Center(child: CircularProgressIndicator())
+                : windows.isEmpty
+                    ? Center(child: Text(translate('No visible remote windows')))
+                    : ListView.builder(
+                        itemCount: windows.length,
+                        itemBuilder: (_, index) {
+                          final window = windows[index];
+                          return ListTile(
+                            title: Text(window.title,
+                                maxLines: 2, overflow: TextOverflow.ellipsis),
+                            subtitle:
+                                window.app.isEmpty ? null : Text(window.app),
+                            onTap: () => unawaited(_openWindow(window)),
+                          );
+                        },
+                      ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(translate(status != null ? 'OK' : 'Cancel')),
+        ),
+      ],
+    );
   }
 }

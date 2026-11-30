@@ -860,6 +860,14 @@ message RemoteWindowSnapshot {
   repeated RemoteAppWindow windows = 1;
 }
 
+message TileRemoteWindows {
+  repeated string ids = 1;
+  sint32 display_x = 2;
+  sint32 display_y = 3;
+  uint32 display_width = 4;
+  uint32 display_height = 5;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -906,6 +914,7 @@ message Misc {
     bool request_remote_windows = 40;
     RemoteWindowSnapshot remote_windows = 41;
     string activate_remote_window = 42;
+    TileRemoteWindows tile_remote_windows = 43;
   }
 }
 

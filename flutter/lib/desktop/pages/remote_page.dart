@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -52,6 +53,8 @@ class RemotePage extends StatefulWidget {
     this.switchUuid,
     this.forceRelay,
     this.isSharedPassword,
+    this.initialFocusWindowId,
+    this.initialFocusWindow,
   }) : super(key: key) {
     initSharedStates(id);
   }
@@ -67,10 +70,14 @@ class RemotePage extends StatefulWidget {
   final String? switchUuid;
   final bool? forceRelay;
   final bool? isSharedPassword;
+  final String? initialFocusWindowId;
+  final RemoteAppWindow? initialFocusWindow;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
+  RemoteWindowFocus? get windowFocus =>
+      (_lastState.value as _RemotePageState?)?._windowFocus;
 
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
@@ -140,6 +147,9 @@ class _RemotePageState extends State<RemotePage>
   DesktopFocusWindowFitter? _focusWindowFitter;
   StreamSubscription<DesktopTabState>? _windowFocusTabSubscription;
   Worker? _windowFocusCollapseWorker;
+  Worker? _initialFocusWorker;
+  bool _initialFocusApplied = false;
+  String? _lastReportedFocusKey;
   Worker? _waylandKeyboardModeWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
@@ -164,6 +174,46 @@ class _RemotePageState extends State<RemotePage>
     if (!immersive) _focusTitlebarDrag?.reset();
     stateGlobal.setWindowFocusHideTabBar(immersive);
     _focusWindowFitter?.onFocusOrChromeChanged();
+    _reportFocusedWindowToMain(selected);
+  }
+
+  void _reportFocusedWindowToMain(RemoteAppWindow? selected) {
+    if (isWeb || stateGlobal.windowId == kMainWindowId) return;
+    final curDisplay = _ffi.ffiModel.pi.currentDisplay;
+    final displayRect = _ffi.ffiModel.rect;
+    final key = selected == null || selected.minimized
+        ? ''
+        : '${selected.id}@$curDisplay';
+    if (key == _lastReportedFocusKey) return;
+    _lastReportedFocusKey = key;
+    final payload = <String, dynamic>{
+      'window_id': stateGlobal.windowId,
+      'id': widget.id,
+      if (selected != null && !selected.minimized) ...{
+        'remote_window_id': selected.id,
+        'display': curDisplay,
+        if (displayRect != null) ...{
+          'x': displayRect.left,
+          'y': displayRect.top,
+          'width': displayRect.width,
+          'height': displayRect.height,
+        },
+      },
+    };
+    unawaited(DesktopMultiWindow.invokeMethod(
+      kMainWindowId,
+      kWindowEventFocusWindowChanged,
+      jsonEncode(payload),
+    ).catchError((_) {}));
+  }
+
+  void _applyInitialFocusIfNeeded() {
+    if (_initialFocusApplied || !mounted) return;
+    final focus = _windowFocus;
+    final initialId = widget.initialFocusWindowId;
+    if (focus == null || initialId == null || !focus.supported) return;
+    _initialFocusApplied = true;
+    focus.selectWindow(initialId, initial: widget.initialFocusWindow);
   }
 
   void _initStates(String id) {
@@ -197,6 +247,15 @@ class _RemotePageState extends State<RemotePage>
           widget.tabController?.state.listen((_) => _syncWindowFocusTabBar());
       _windowFocusCollapseWorker = ever(
           widget.toolbarState.collapse, (_) => _syncWindowFocusTabBar());
+      if (widget.initialFocusWindowId != null) {
+        _initialFocusWorker = ever(_ffi.ffiModel.pi.isSet, (bool isSet) {
+          if (isSet) _applyInitialFocusIfNeeded();
+        });
+        if (_ffi.ffiModel.pi.isSet.value) {
+          WidgetsBinding.instance
+              .addPostFrameCallback((_) => _applyInitialFocusIfNeeded());
+        }
+      }
     }
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
@@ -567,6 +626,9 @@ class _RemotePageState extends State<RemotePage>
       _isWindowBlur = false;
     }
     _videoQuality?.setForeground(true);
+    if (_isSelectedTab && _windowFocus?.selected != null) {
+      unawaited(_windowFocus!.activateSelected());
+    }
     if (isMacOS) stateGlobal.getInputSource(force: true);
     stateGlobal.isFocused.value = true;
 
@@ -725,9 +787,11 @@ class _RemotePageState extends State<RemotePage>
 
     _pointerLockCenterDebounceTimer?.cancel();
     _pointerLockCenterDebounceTimer = null;
+    _initialFocusWorker?.dispose();
     _windowFocusCollapseWorker?.dispose();
     _windowFocusTabSubscription?.cancel();
     _windowFocus?.removeListener(_syncWindowFocusTabBar);
+    _reportFocusedWindowToMain(null);
     _focusWindowFitter?.dispose();
     _focusTitlebarDrag?.reset();
     if (_windowFocus?.selected != null) {

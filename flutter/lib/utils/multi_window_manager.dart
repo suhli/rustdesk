@@ -65,6 +65,119 @@ class RustDeskMultiWindowManager {
   final List<int> _viewCameraWindows = List.empty(growable: true);
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
+  final Map<int, ({String peerId, String remoteWindowId, int display})>
+      _focusedWindows = {};
+  final Map<String, String> _pendingHandoffCachedPeerData = {};
+
+  void cacheHandoffPeerData(String peerId, String cachedData) {
+    _pendingHandoffCachedPeerData[peerId] = cachedData;
+  }
+
+  String? takeHandoffPeerData(String peerId) =>
+      _pendingHandoffCachedPeerData.remove(peerId);
+
+  Future<int?> findActiveRemoteDesktopWindow(String peerId) async {
+    for (final windowId in _remoteDesktopWindows) {
+      if (!_activeWindows.contains(windowId)) continue;
+      try {
+        final list = await DesktopMultiWindow.invokeMethod(
+            windowId, kWindowEventGetRemoteList);
+        if (list is String &&
+            list.split(',').where((e) => e.isNotEmpty).contains(peerId)) {
+          return windowId;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<void> openFocusWindow({
+    required String peerId,
+    required String focusWindowId,
+    Map<String, dynamic>? focusWindowJson,
+    int? sourceWindowId,
+    String? sessionId,
+    int? display,
+  }) async {
+    for (final windowId in _remoteDesktopWindows) {
+      if (!_activeWindows.contains(windowId)) continue;
+      try {
+        final matched = await DesktopMultiWindow.invokeMethod(
+          windowId,
+          kWindowEventActiveFocusWindow,
+          jsonEncode({'id': peerId, 'focus_window_id': focusWindowId}),
+        );
+        if (matched == true) return;
+      } catch (_) {}
+    }
+
+    final params = <String, dynamic>{
+      'type': WindowType.RemoteDesktop.index,
+      'id': peerId,
+      'focus_window_id': focusWindowId,
+      if (focusWindowJson != null) 'focus_window': focusWindowJson,
+      if (sourceWindowId != null) 'tab_window_id': sourceWindowId,
+      if (sessionId != null) 'session_id': sessionId,
+      if (display != null) 'display': display,
+      if (display != null) 'displays': [display],
+    };
+    await _newSession(
+      false,
+      WindowType.RemoteDesktop,
+      kWindowEventNewRemoteDesktop,
+      peerId,
+      _remoteDesktopWindows,
+      jsonEncode(params),
+    );
+  }
+
+  Future<void> updateFocusedWindow({
+    required int windowId,
+    required String peerId,
+    String? remoteWindowId,
+    int? display,
+    Rect? displayRect,
+  }) async {
+    if (remoteWindowId == null || display == null) {
+      _focusedWindows.remove(windowId);
+      return;
+    }
+    _focusedWindows[windowId] = (
+      peerId: peerId,
+      remoteWindowId: remoteWindowId,
+      display: display,
+    );
+    if (displayRect == null || displayRect.isEmpty) return;
+
+    final ids = <String>[];
+    final seen = <String>{};
+    for (final entry in _focusedWindows.entries) {
+      if (!_activeWindows.contains(entry.key)) continue;
+      final info = entry.value;
+      if (info.peerId == peerId &&
+          info.display == display &&
+          seen.add(info.remoteWindowId)) {
+        ids.add(info.remoteWindowId);
+      }
+    }
+    if (ids.length < 2) return;
+    try {
+      await DesktopMultiWindow.invokeMethod(
+        windowId,
+        kWindowEventTileFocusedWindows,
+        jsonEncode({
+          'id': peerId,
+          'ids': ids,
+          'x': displayRect.left,
+          'y': displayRect.top,
+          'width': displayRect.width,
+          'height': displayRect.height,
+        }),
+      );
+    } catch (e) {
+      debugPrint('Failed to request remote window tiling: $e');
+    }
+  }
 
   moveTabToNewWindow(int windowId, String peerId, String sessionId,
       WindowType windowType) async {
@@ -546,6 +659,7 @@ class RustDeskMultiWindowManager {
   /// `rustDeskWinManager.call(WindowType.Main, kWindowEventHide, {"id": windowId!});`
   Future<void> unregisterActiveWindow(int windowId) async {
     _activeWindows.remove(windowId);
+    _focusedWindows.remove(windowId);
     if (windowId != kMainWindowId) {
       _inactiveWindows.add(windowId);
     }

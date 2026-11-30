@@ -838,6 +838,46 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         final screenRect = parseParamScreenRect(args);
         await rustDeskWinManager.openMonitorSession(
             windowId, peerId, display, displayCount, screenRect, windowType);
+      } else if (call.method == kWindowEventOpenFocusWindow) {
+        final args = jsonDecode(call.arguments) as Map<String, dynamic>;
+        await rustDeskWinManager.openFocusWindow(
+          peerId: args['peer_id'] as String,
+          focusWindowId: args['focus_window_id'] as String,
+          focusWindowJson: args['focus_window'] is Map
+              ? Map<String, dynamic>.from(args['focus_window'] as Map)
+              : null,
+          sourceWindowId: args['source_window_id'] as int?,
+          sessionId: args['session_id'] as String?,
+          display: args['display'] as int?,
+        );
+      } else if (call.method == kWindowEventFocusWindowChanged) {
+        final args = jsonDecode(call.arguments) as Map<String, dynamic>;
+        final x = args['x'];
+        final y = args['y'];
+        final width = args['width'];
+        final height = args['height'];
+        final displayRect =
+            x is num && y is num && width is num && height is num
+                ? Rect.fromLTWH(
+                    x.toDouble(),
+                    y.toDouble(),
+                    width.toDouble(),
+                    height.toDouble(),
+                  )
+                : null;
+        await rustDeskWinManager.updateFocusedWindow(
+          windowId: args['window_id'] as int,
+          peerId: args['id'] as String,
+          remoteWindowId: args['remote_window_id'] as String?,
+          display: args['display'] as int?,
+          displayRect: displayRect,
+        );
+      } else if (call.method == kWindowEventGetCachedSessionData) {
+        final args = jsonDecode(call.arguments) as Map<String, dynamic>;
+        final id = args['id'];
+        if (id is String) {
+          return rustDeskWinManager.takeHandoffPeerData(id);
+        }
       } else if (call.method == kWindowEventRemoteWindowCoords) {
         final windowId = int.tryParse(call.arguments);
         if (windowId != null) {

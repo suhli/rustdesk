@@ -2009,6 +2009,37 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
                         session.activate_remote_window(id.to_owned());
                     }
                 }
+                #[cfg(any(
+                    target_os = "android",
+                    target_os = "ios",
+                    target_os = "windows",
+                    target_os = "macos"
+                ))]
+                Some("tile-remote-windows") => {
+                    if let (Some(obj), Some(session)) = (
+                        v.as_object(),
+                        sessions::get_session_by_session_id(&session_id),
+                    ) {
+                        let ids: Vec<String> = obj
+                            .get("ids")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| item.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let x = obj.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let y = obj.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let width =
+                            obj.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let height =
+                            obj.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        if ids.len() >= 2 && width > 0 && height > 0 {
+                            session.tile_remote_windows(ids, x, y, width, height);
+                        }
+                    }
+                }
                 _ => {}
             },
             _ => {}
