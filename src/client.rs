@@ -298,7 +298,7 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                         // direct attempt is still in flight (here or in `unfinished`), hold it
                         // and keep racing for the preference window instead of discarding them.
                         if webrtc_fut.is_none() && unfinished.is_empty() {
-                            return Ok(conn);
+                            return Ok(held.take().unwrap_or(conn));
                         }
                         if held.is_none() {
                             held = Some(conn);
@@ -5748,6 +5748,19 @@ mod webrtc_race_tests {
         .unwrap();
         assert_eq!(got, "relay");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn held_webrtc_relay_not_overwritten_by_later_fallback_relay() {
+        let got = race_transports_prefer_webrtc(
+            ok_after(10, "webrtc-turn"),
+            vec![ok_after(50, "tcp-relay")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "webrtc-turn");
     }
 
     #[tokio::test]
