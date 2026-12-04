@@ -14,6 +14,7 @@ on:
       bundle_id:
         description: 'iOS only: enter your app Bundle ID (must match the profile for signing)'
         type: string
+        default: org.rustdesk.enhanced.ios
       signing:
         description: 'iOS only: unsigned IPA for LiveContainer or re-signing; other modes use Apple signing secrets'
         type: choice
