@@ -294,5 +294,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("install-directory-not-empty-tip", "The selected folder is not empty. Installation may delete existing data. Consider choosing a different folder."),
         ("window_focus_peer_upgrade_tip", "Run a RustDesk build with window focus on the remote Windows PC, then reconnect."),
         ("window_focus_keyboard_permission_tip", "Ask the remote Windows user to allow keyboard and mouse control for this session."),
+        ("ice-servers-tip", "Comma-separated STUN/TURN URLs for WebRTC (e.g. stun:stun.miwifi.com:3478). Leave empty to use defaults."),
     ].iter().cloned().collect();
 }

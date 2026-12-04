@@ -1000,6 +1000,54 @@ class _GeneralState extends State<_General> {
           ),
         );
       }(),
+      if (!isWeb)
+        () {
+          final storedIce = bind.mainGetOptionSync(key: kOptionIceServers);
+          final iceController = TextEditingController(text: storedIce);
+          final typedIce = RxString(storedIce);
+          final savedIce = RxString(storedIce);
+          final isIceFixed = isOptionFixed(kOptionIceServers);
+          return Tooltip(
+            message: translate('ice-servers-tip'),
+            child: _SubLabeledWidget(
+              context,
+              'ICE/STUN servers',
+              Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: iceController,
+                    enabled: !isIceFixed,
+                    onChanged: (v) => typedIce.value = v,
+                    decoration: const InputDecoration(
+                      hintText: 'stun:stun.miwifi.com:3478,stun:stun.qq.com:3478',
+                      contentPadding:
+                          EdgeInsets.symmetric(vertical: 12, horizontal: 12),
+                    ),
+                  ).workaroundFreezeLinuxMint().marginOnly(right: 15),
+                ),
+                Obx(() => Offstage(
+                      offstage: typedIce.value.trim() == savedIce.value.trim(),
+                      child: ElevatedButton(
+                        onPressed: !isIceFixed
+                            ? () async {
+                                final v = iceController.text.trim();
+                                await bind.mainSetOption(
+                                    key: kOptionIceServers, value: v);
+                                if (iceController.text != v) {
+                                  iceController.text = v;
+                                }
+                                typedIce.value = v;
+                                savedIce.value = v;
+                              }
+                            : null,
+                        child: Text(translate('Apply')),
+                      ),
+                    ))
+              ]),
+              enabled: !isIceFixed,
+            ),
+          );
+        }(),
     ];
   }
 }

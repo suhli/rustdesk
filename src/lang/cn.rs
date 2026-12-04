@@ -940,5 +940,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("AI super-resolution", "AI 超分"),
         ("window_focus_peer_upgrade_tip", "请在被控 Windows 电脑上运行支持窗口专注的 RustDesk 版本，然后重新连接。"),
         ("window_focus_keyboard_permission_tip", "请让 Windows 被控端为当前会话授予键鼠控制权限。"),
+        ("ICE/STUN servers", "ICE/STUN 服务器"),
+        ("ice-servers-tip", "用于 WebRTC 的 STUN/TURN 服务器列表，多个用英文逗号分隔（如 stun:stun.miwifi.com:3478）。留空则使用默认服务器。"),
     ].iter().cloned().collect();
 }

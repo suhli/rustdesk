@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FilteringTextInputFormatter;
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:get/get.dart';
@@ -106,6 +107,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _disableUdp = false;
   var _enableIpv6Punch = false;
   var _enableWebrtc = false;
+  var _relayFallbackDelay = "";
+  var _iceServers = "";
   var _isUsingPublicServer = false;
   var _allowAskForNoteAtEndOfConnection = false;
   var _preventSleepWhileConnected = true;
@@ -150,6 +153,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
     _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
     _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+    _relayFallbackDelay =
+        bind.mainGetLocalOption(key: kOptionRelayFallbackDelay);
+    _iceServers = bind.mainGetOptionSync(key: kOptionIceServers);
     _allowAskForNoteAtEndOfConnection =
         mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
     _preventSleepWhileConnected =
@@ -905,6 +911,44 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       });
                     },
             ),
+          if (!incomingOnly && _enableWebrtc)
+            SettingsTile.navigation(
+              title: Text(translate('Relay fallback delay in seconds')),
+              value: Text(
+                  _relayFallbackDelay.isEmpty ? '2.5' : _relayFallbackDelay),
+              enabled: !isOptionFixed(kOptionRelayFallbackDelay),
+              onPressed: (_) async {
+                final v = await _editRelayFallbackDelay(context);
+                if (v == null) return;
+                await bind.mainSetLocalOption(
+                    key: kOptionRelayFallbackDelay, value: v);
+                if (mounted) {
+                  setState(() {
+                    _relayFallbackDelay = v;
+                  });
+                }
+              },
+            ),
+          if (!isWeb)
+            SettingsTile.navigation(
+              title: Text(translate('ICE/STUN servers')),
+              description: Text(
+                _iceServers.isEmpty ? translate('Default') : _iceServers,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              enabled: !isOptionFixed(kOptionIceServers),
+              onPressed: (_) async {
+                final v = await _editIceServers(context);
+                if (v == null) return;
+                await bind.mainSetOption(key: kOptionIceServers, value: v);
+                if (mounted) {
+                  setState(() {
+                    _iceServers = v;
+                  });
+                }
+              },
+            ),
           SettingsTile(
               title: Text(translate('Language')),
               leading: Icon(Icons.translate),
@@ -1126,6 +1170,102 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
       return false;
     }
     return true;
+  }
+
+  Future<String?> _editRelayFallbackDelay(BuildContext context) async {
+    final controller = TextEditingController(text: _relayFallbackDelay);
+    final value = await showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final v = controller.text.trim();
+          final valid = v.isEmpty ||
+              (!v.endsWith('.') &&
+                  double.tryParse(v) != null &&
+                  double.tryParse(v) != 0);
+          return AlertDialog(
+            title: Text(translate('Relay fallback delay in seconds')),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(translate('relay-fallback-delay-tip')),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    inputFormatters: [
+                      FilteringTextInputFormatter.allow(
+                          RegExp(r'^([0-9]|[1-9][0-9])(\.[0-9]?)?$')),
+                    ],
+                    decoration: const InputDecoration(hintText: '2.5'),
+                    onChanged: (_) => setDialogState(() {}),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(translate('Cancel')),
+              ),
+              TextButton(
+                onPressed: valid ? () => Navigator.pop(context, v) : null,
+                child: Text(translate('Save')),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    controller.dispose();
+    return value;
+  }
+
+  Future<String?> _editIceServers(BuildContext context) async {
+    final controller = TextEditingController(text: _iceServers);
+    final value = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(translate('ICE/STUN servers')),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(translate('ice-servers-tip')),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                autocorrect: false,
+                minLines: 2,
+                maxLines: 4,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  hintText: 'stun:stun.miwifi.com:3478,stun:stun.qq.com:3478',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(translate('Cancel')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: Text(translate('Save')),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    return value;
   }
 
   defaultDisplaySection() {
