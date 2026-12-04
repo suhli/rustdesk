@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
@@ -632,5 +633,110 @@ void main() {
     expect(tile['v']['ids'], ['10:20', '30:40']);
     expect(tile['v']['width'], 1920);
     expect(tile['v']['height'], 1080);
+  });
+
+  test('RemoteAppWindow preserves icon across deduped polls and title updates',
+      () {
+    final peer = _Peer();
+    final session = _Session(peer);
+    final focus = RemoteWindowFocus(session, onCrop: (_) {});
+    addTearDown(focus.dispose);
+
+    final pngBytes = Uint8List.fromList([137, 80, 78, 71, 1, 2, 3, 4]);
+    final win = RemoteAppWindow(
+      '7:8',
+      'Tab 1 - Chrome',
+      'chrome.exe',
+      const Rect.fromLTWH(100, 100, 800, 600),
+      iconPng: pngBytes,
+    );
+    final parsed = RemoteAppWindow.parse(win.toJson());
+    expect(parsed?.iconPng, pngBytes);
+
+    var notifications = 0;
+    focus.addListener(() => notifications++);
+    focus.selectWindow('7:8', initial: win);
+    final afterInitial = notifications;
+
+    // Poll with omitted icon and unchanged title: icon stays cached, no extra notify.
+    peer.onRemoteWindows!.call(jsonEncode([
+      {
+        'id': '7:8',
+        'title': 'Tab 1 - Chrome',
+        'app': 'chrome.exe',
+        'minimized': false,
+        'x': 100,
+        'y': 100,
+        'width': 800,
+        'height': 600,
+      }
+    ]));
+    expect(focus.selected?.iconPng, pngBytes);
+    expect(notifications, afterInitial);
+
+    // Poll with updated remote window title: updates selected title while keeping icon.
+    peer.onRemoteWindows!.call(jsonEncode([
+      {
+        'id': '7:8',
+        'title': 'Tab 2 - Chrome',
+        'app': 'chrome.exe',
+        'minimized': false,
+        'x': 100,
+        'y': 100,
+        'width': 800,
+        'height': 600,
+      }
+    ]));
+    expect(focus.selected?.title, 'Tab 2 - Chrome');
+    expect(focus.selected?.iconPng, pngBytes);
+    expect(notifications, greaterThan(afterInitial));
+  });
+
+  test('focus taskbar title and AppUserModelID formatting', () {
+    const chrome = RemoteAppWindow(
+      '1:2',
+      '  Docs - Chrome  ',
+      'chrome.exe',
+      Rect.fromLTWH(0, 0, 800, 600),
+    );
+    expect(
+      buildFocusTaskbarTitle(chrome, fallbackTitle: '123456 - RustDesk'),
+      'Docs - Chrome',
+    );
+    const untitled = RemoteAppWindow(
+      '1:2',
+      '   ',
+      'code.exe',
+      Rect.fromLTWH(0, 0, 800, 600),
+    );
+    expect(
+      buildFocusTaskbarTitle(untitled, fallbackTitle: '123456 - RustDesk'),
+      'code.exe',
+    );
+
+    final chromeId =
+        buildFocusAppUserModelId(peerId: '123 456', window: chrome);
+    expect(chromeId, 'RustDesk.Focus.123_456.chrome.exe');
+    expect(chromeId.length, lessThanOrEqualTo(120));
+
+    const wechat = RemoteAppWindow(
+      '1:3',
+      '微信',
+      '微信.exe',
+      Rect.fromLTWH(0, 0, 800, 600),
+    );
+    const dingtalk = RemoteAppWindow(
+      '1:4',
+      '钉钉',
+      '钉钉.exe',
+      Rect.fromLTWH(0, 0, 800, 600),
+    );
+    final wechatId =
+        buildFocusAppUserModelId(peerId: '123456', window: wechat);
+    final dingtalkId =
+        buildFocusAppUserModelId(peerId: '123456', window: dingtalk);
+    expect(wechatId, isNot(equals(dingtalkId)));
+    expect(RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(wechatId), isTrue);
+    expect(wechatId.length, lessThanOrEqualTo(120));
   });
 }

@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
@@ -853,6 +854,217 @@ class DesktopFocusWindowFitter {
     _resizeDebounce?.cancel();
     _preFocusFrame = null;
     _preFocusMaximized = false;
+  }
+}
+
+const _kWindowTaskbarChannel =
+    MethodChannel('org.rustdesk.rustdesk/window_taskbar');
+
+String _shortStableHash(String value) {
+  var hash = 0x811c9dc5;
+  for (final unit in value.codeUnits) {
+    hash ^= unit;
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return hash.toRadixString(16).padLeft(8, '0');
+}
+
+String buildFocusTaskbarTitle(
+  RemoteAppWindow window, {
+  required String fallbackTitle,
+}) {
+  final title = window.title.trim();
+  if (title.isNotEmpty) return title;
+  final app = window.app.trim();
+  if (app.isNotEmpty) return app;
+  return fallbackTitle;
+}
+
+String buildFocusAppUserModelId({
+  required String peerId,
+  required RemoteAppWindow window,
+}) {
+  String sanitize(String input) => input
+      .trim()
+      .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_')
+      .replaceAll(RegExp(r'_+'), '_')
+      .replaceAll(RegExp(r'^[._]+|[._]+$'), '');
+
+  final safePeer = sanitize(peerId);
+  final rawApp = window.app.trim().isNotEmpty ? window.app.trim() : window.id;
+  final safeApp = sanitize(rawApp);
+  final needsHash = safeApp.isEmpty ||
+      rawApp.codeUnits.any((c) => c > 0x7f) ||
+      safeApp.length > 64;
+  final peerPart = safePeer.isEmpty ? 'peer' : safePeer;
+  final appPart = needsHash
+      ? '${safeApp.isEmpty ? 'app' : safeApp.substring(0, math.min(24, safeApp.length))}.${_shortStableHash(rawApp)}'
+      : safeApp;
+  final combined = 'RustDesk.Focus.$peerPart.$appPart';
+  return combined.length <= 120 ? combined : combined.substring(0, 120);
+}
+
+class DesktopFocusTaskbarSync {
+  static bool _overridden = false;
+  static String? _activeTitleKey;
+  static String? _activeAppId;
+  static Uint8List? _activeIconPng;
+  static int _generation = 0;
+
+  static Uint8List? _decodedSourcePng;
+  static int _decodedWidth = 0;
+  static int _decodedHeight = 0;
+  static Uint8List? _decodedRgba;
+
+  static void sync({
+    required String peerId,
+    required RemoteAppWindow? selected,
+    required bool isSelectedTab,
+  }) {
+    if (!isWindows ||
+        isWeb ||
+        !isSelectedTab ||
+        stateGlobal.windowId == kMainWindowId) {
+      return;
+    }
+    if (selected == null || selected.minimized) {
+      _clear(peerId: peerId, restoreTitle: true);
+      return;
+    }
+
+    final fallbackTitle = getWindowNameWithId(peerId);
+    final title = buildFocusTaskbarTitle(selected, fallbackTitle: fallbackTitle);
+    final titleKey = '$peerId\x00$title';
+    if (_activeTitleKey != titleKey) {
+      _activeTitleKey = titleKey;
+      unawaited(WindowController.fromWindowId(stateGlobal.windowId)
+          .setTitle(title)
+          .catchError((_) {}));
+    }
+
+    final appId = buildFocusAppUserModelId(peerId: peerId, window: selected);
+    final iconPng = selected.iconPng;
+    final iconUnchanged = _bytesEqual(_activeIconPng, iconPng);
+    if (_overridden && _activeAppId == appId && iconUnchanged) {
+      return;
+    }
+
+    _overridden = true;
+    _activeAppId = appId;
+    _activeIconPng = iconPng;
+    final gen = ++_generation;
+    unawaited(_applyPresentation(gen: gen, appId: appId, iconPng: iconPng));
+  }
+
+  static void clearIfActive({
+    required String peerId,
+    required bool isSelectedTab,
+  }) {
+    if (!isWindows ||
+        isWeb ||
+        !isSelectedTab ||
+        stateGlobal.windowId == kMainWindowId) {
+      return;
+    }
+    _clear(peerId: peerId, restoreTitle: true);
+  }
+
+  static void _clear({required String peerId, required bool restoreTitle}) {
+    if (!_overridden && _activeTitleKey == null) return;
+    _overridden = false;
+    _activeTitleKey = null;
+    _activeAppId = null;
+    _activeIconPng = null;
+    _generation++;
+    if (restoreTitle) {
+      unawaited(WindowController.fromWindowId(stateGlobal.windowId)
+          .setTitle(getWindowNameWithId(peerId))
+          .catchError((_) {}));
+    }
+    unawaited(_kWindowTaskbarChannel
+        .invokeMethod<void>('clearFocusPresentation')
+        .catchError((_) {}));
+  }
+
+  static bool _bytesEqual(Uint8List? a, Uint8List? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static Future<void> _applyPresentation({
+    required int gen,
+    required String appId,
+    required Uint8List? iconPng,
+  }) async {
+    int width = 0;
+    int height = 0;
+    Uint8List? rgba;
+    if (iconPng != null && iconPng.isNotEmpty) {
+      if (_bytesEqual(_decodedSourcePng, iconPng) && _decodedRgba != null) {
+        width = _decodedWidth;
+        height = _decodedHeight;
+        rgba = _decodedRgba;
+      } else {
+        final decoded = await _decodePngToRgba(iconPng);
+        if (gen != _generation) return;
+        if (decoded != null) {
+          _decodedSourcePng = iconPng;
+          _decodedWidth = decoded.width;
+          _decodedHeight = decoded.height;
+          _decodedRgba = decoded.rgba;
+          width = decoded.width;
+          height = decoded.height;
+          rgba = decoded.rgba;
+        }
+      }
+    }
+    if (gen != _generation) return;
+    try {
+      await _kWindowTaskbarChannel.invokeMethod<void>(
+        'setFocusPresentation',
+        <String, dynamic>{
+          'appId': appId,
+          if (rgba != null && width > 0 && height > 0) ...{
+            'width': width,
+            'height': height,
+            'rgba': rgba,
+          },
+        },
+      );
+    } catch (e) {
+      debugPrint('Failed to update Windows focus taskbar presentation: $e');
+    }
+  }
+
+  static Future<({int width, int height, Uint8List rgba})?> _decodePngToRgba(
+    Uint8List png,
+  ) async {
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      codec = await ui.instantiateImageCodec(png);
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (data == null || image.width <= 0 || image.height <= 0) {
+        return null;
+      }
+      return (
+        width: image.width,
+        height: image.height,
+        rgba: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+      );
+    } catch (e) {
+      debugPrint('Failed to decode remote window icon PNG: $e');
+      return null;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
   }
 }
 

@@ -5353,8 +5353,14 @@ impl Connection {
         {
             return;
         }
-        match tokio::task::spawn_blocking(crate::platform::windows_focus::snapshot).await {
+        let skip_icons = self.remote_windows.sent_icon_ids();
+        match tokio::task::spawn_blocking(move || {
+            crate::platform::windows_focus::snapshot_for_connection(&skip_icons)
+        })
+        .await
+        {
             Ok(snapshot) => {
+                self.remote_windows.update_sent_icons(&snapshot);
                 let mut misc = Misc::new();
                 misc.set_remote_windows(snapshot);
                 let mut message = Message::new();
@@ -5403,10 +5409,13 @@ impl Connection {
             req.display_width,
             req.display_height,
         );
+        let skip_icons = self.remote_windows.sent_icon_ids();
         match tokio::task::spawn_blocking(move || {
             let moved = crate::platform::windows_focus::tile(&ids, display_rect);
             if moved {
-                Some(crate::platform::windows_focus::snapshot())
+                Some(crate::platform::windows_focus::snapshot_for_connection(
+                    &skip_icons,
+                ))
             } else {
                 None
             }
@@ -5414,6 +5423,7 @@ impl Connection {
         .await
         {
             Ok(Some(snapshot)) => {
+                self.remote_windows.update_sent_icons(&snapshot);
                 let mut misc = Misc::new();
                 misc.set_remote_windows(snapshot);
                 let mut message = Message::new();

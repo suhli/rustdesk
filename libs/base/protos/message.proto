@@ -854,6 +854,7 @@ message RemoteAppWindow {
   uint32 width = 6;
   uint32 height = 7;
   bool minimized = 8;
+  bytes icon_png = 9;
 }
 
 message RemoteWindowSnapshot {

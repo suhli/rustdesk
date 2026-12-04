@@ -174,6 +174,11 @@ class _RemotePageState extends State<RemotePage>
     if (!immersive) _focusTitlebarDrag?.reset();
     stateGlobal.setWindowFocusHideTabBar(immersive);
     _focusWindowFitter?.onFocusOrChromeChanged();
+    DesktopFocusTaskbarSync.sync(
+      peerId: widget.id,
+      selected: selected,
+      isSelectedTab: true,
+    );
     _reportFocusedWindowToMain(selected);
   }
 
@@ -792,6 +797,10 @@ class _RemotePageState extends State<RemotePage>
     _windowFocusTabSubscription?.cancel();
     _windowFocus?.removeListener(_syncWindowFocusTabBar);
     _reportFocusedWindowToMain(null);
+    DesktopFocusTaskbarSync.clearIfActive(
+      peerId: widget.id,
+      isSelectedTab: _isSelectedTab,
+    );
     _focusWindowFitter?.dispose();
     _focusTitlebarDrag?.reset();
     if (_windowFocus?.selected != null) {

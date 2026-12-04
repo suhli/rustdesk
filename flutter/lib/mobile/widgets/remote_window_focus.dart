@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -15,11 +16,21 @@ const _fitOption = 'mobile-window-focus-fit';
 
 class RemoteAppWindow {
   const RemoteAppWindow(this.id, this.title, this.app, this.rect,
-      {this.minimized = false});
+      {this.minimized = false, this.iconPng});
 
   final String id, title, app;
   final Rect rect;
   final bool minimized;
+  final Uint8List? iconPng;
+
+  RemoteAppWindow withIcon(Uint8List? iconPng) => RemoteAppWindow(
+        id,
+        title,
+        app,
+        rect,
+        minimized: minimized,
+        iconPng: iconPng,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -30,6 +41,8 @@ class RemoteAppWindow {
         'width': minimized ? 0 : rect.width.round(),
         'height': minimized ? 0 : rect.height.round(),
         'minimized': minimized,
+        if (iconPng != null && iconPng!.isNotEmpty)
+          'icon': base64Encode(iconPng!),
       };
 
   static RemoteAppWindow? parse(Object? value) {
@@ -48,6 +61,16 @@ class RemoteAppWindow {
         (!minimized && (width <= 0 || height <= 0))) {
       return null;
     }
+    Uint8List? iconPng;
+    final rawIcon = value['icon'];
+    if (rawIcon is String && rawIcon.isNotEmpty && rawIcon.length <= 65536) {
+      try {
+        final decoded = base64Decode(rawIcon);
+        if (decoded.isNotEmpty && decoded.length <= 32768) {
+          iconPng = decoded;
+        }
+      } catch (_) {}
+    }
     return RemoteAppWindow(
         id,
         title,
@@ -56,7 +79,8 @@ class RemoteAppWindow {
             ? Rect.zero
             : Rect.fromLTWH(x.toDouble(), y.toDouble(), width.toDouble(),
                 height.toDouble()),
-        minimized: minimized);
+        minimized: minimized,
+        iconPng: iconPng);
   }
 }
 
@@ -68,6 +92,7 @@ class RemoteWindowFocus extends ChangeNotifier {
   final FFI ffi;
   final ValueChanged<Rect?> onCrop;
   final String _fitOptionKey;
+  final Map<String, Uint8List> _iconCache = {};
   List<RemoteAppWindow>? _windows;
   RemoteAppWindow? selected;
   String? _pendingSelectId;
@@ -100,6 +125,9 @@ class RemoteWindowFocus extends ChangeNotifier {
     );
     unawaited(_activate(id));
     if (initial != null) {
+      if (initial.iconPng != null && initial.iconPng!.isNotEmpty) {
+        _iconCache[initial.id] = initial.iconPng!;
+      }
       _pendingSelectId = null;
       _select(initial);
     } else {
@@ -287,10 +315,25 @@ class RemoteWindowFocus extends ChangeNotifier {
     try {
       final snapshot = jsonDecode(data);
       if (snapshot is! List) return;
-      _windows = snapshot
+      final parsed = snapshot
           .map(RemoteAppWindow.parse)
           .whereType<RemoteAppWindow>()
           .toList();
+      final activeIds = <String>{};
+      final hydrated = <RemoteAppWindow>[];
+      for (final window in parsed) {
+        activeIds.add(window.id);
+        final icon = window.iconPng;
+        if (icon != null && icon.isNotEmpty) {
+          _iconCache[window.id] = icon;
+          hydrated.add(window);
+        } else {
+          final cached = _iconCache[window.id];
+          hydrated.add(cached != null ? window.withIcon(cached) : window);
+        }
+      }
+      _iconCache.removeWhere((id, _) => !activeIds.contains(id));
+      _windows = hydrated;
     } on FormatException catch (error) {
       debugPrint('Invalid remote window list: ${error.message}');
       return;
@@ -326,8 +369,14 @@ class RemoteWindowFocus extends ChangeNotifier {
                 display == null ||
                 window.rect.intersect(display).isEmpty)) {
           _select(window);
+        } else if (window.title != selection.title ||
+            window.app != selection.app ||
+            !identical(window.iconPng, selection.iconPng)) {
+          selected = window;
+          notifyListeners();
+        } else if (_picking) {
+          notifyListeners();
         }
-        if (_picking) notifyListeners();
         return;
       }
       clear();

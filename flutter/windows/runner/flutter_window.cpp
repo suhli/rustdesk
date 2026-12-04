@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "win32_desktop.h"
+#include "win32_taskbar.h"
 
 namespace {
 
@@ -103,6 +104,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  Win32Taskbar::RegisterMethodChannel(flutter_controller_.get());
 
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
@@ -153,6 +155,7 @@ bool FlutterWindow::OnCreate() {
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    Win32Taskbar::RegisterMethodChannel(flutter_view_controller);
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 

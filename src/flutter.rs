@@ -963,14 +963,24 @@ impl InvokeUiSession for FlutterHandler {
         target_os = "macos"
     ))]
     fn remote_windows(&self, snapshot: RemoteWindowSnapshot) {
+        const MAX_ICON_PNG_BYTES: usize = 32 * 1024;
         let windows: Vec<_> = snapshot
             .windows
             .into_iter()
             .take(100)
             .map(|window| {
-                serde_json::json!({"id": window.id, "app": window.app, "title": window.title,
+                let mut item = serde_json::json!({"id": window.id, "app": window.app, "title": window.title,
                     "x": window.x, "y": window.y, "width": window.width, "height": window.height,
-                    "minimized": window.minimized})
+                    "minimized": window.minimized});
+                if !window.icon_png.is_empty() && window.icon_png.len() <= MAX_ICON_PNG_BYTES {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert(
+                            "icon".to_owned(),
+                            serde_json::Value::String(crate::encode64(window.icon_png.as_ref())),
+                        );
+                    }
+                }
+                item
             })
             .collect();
         self.push_event(

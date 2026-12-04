@@ -8,13 +8,22 @@ use std::{
 };
 use winapi::{
     shared::{
-        minwindef::{BOOL, DWORD, FALSE, LPARAM, TRUE},
+        basetsd::DWORD_PTR,
+        minwindef::{BOOL, DWORD, FALSE, LPARAM, TRUE, UINT},
         ntdef::HRESULT,
-        windef::{HWND, RECT},
+        windef::{HDC, HICON, HWND, RECT},
     },
     um::{
-        handleapi::CloseHandle, processthreadsapi::OpenProcess,
-        winbase::QueryFullProcessImageNameW, winnt::PROCESS_QUERY_LIMITED_INFORMATION, winuser,
+        handleapi::CloseHandle,
+        processthreadsapi::OpenProcess,
+        shellapi::ExtractIconExW,
+        winbase::QueryFullProcessImageNameW,
+        wingdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        },
+        winnt::PROCESS_QUERY_LIMITED_INFORMATION,
+        winuser,
     },
 };
 
@@ -31,12 +40,21 @@ extern "system" {
 const MAX_WINDOWS: usize = 100;
 const EXTENDED_FRAME_BOUNDS: DWORD = 9;
 const CLOAKED: DWORD = 14;
+const ICON_SIZE: u32 = 48;
+const MAX_ICON_PNG_BYTES: usize = 32 * 1024;
+const ICON_QUERY_TIMEOUT_MS: UINT = 50;
+const ICON_SMALL_KIND: usize = 0;
+const ICON_BIG_KIND: usize = 1;
+const ICON_SMALL2_KIND: usize = 2;
+const GCL_ICON_BIG: i32 = -14;
+const GCL_ICON_SMALL: i32 = -34;
 
 #[derive(Default)]
 pub(crate) struct WindowSnapshots {
     last_snapshot: Option<Instant>,
     last_activation: Option<Instant>,
     last_tile: Option<Instant>,
+    sent_icons: HashSet<String>,
 }
 
 impl WindowSnapshots {
@@ -72,18 +90,40 @@ impl WindowSnapshots {
         self.last_tile = Some(Instant::now());
         true
     }
+
+    pub(crate) fn sent_icon_ids(&self) -> HashSet<String> {
+        self.sent_icons.clone()
+    }
+
+    pub(crate) fn update_sent_icons(&mut self, snapshot: &RemoteWindowSnapshot) {
+        let mut active = HashSet::with_capacity(snapshot.windows.len());
+        for window in &snapshot.windows {
+            if !window.icon_png.is_empty() || self.sent_icons.contains(&window.id) {
+                active.insert(window.id.clone());
+            }
+        }
+        self.sent_icons = active;
+    }
 }
 
-pub(crate) fn snapshot() -> RemoteWindowSnapshot {
-    let mut windows = Vec::new();
+struct SnapshotCollector<'a> {
+    windows: Vec<RemoteAppWindow>,
+    skip_icons: &'a HashSet<String>,
+}
+
+pub(crate) fn snapshot_for_connection(skip_icons: &HashSet<String>) -> RemoteWindowSnapshot {
+    let mut collector = SnapshotCollector {
+        windows: Vec::new(),
+        skip_icons,
+    };
     if super::windows_touch::on_default_input_desktop() {
         let result = unsafe {
             winuser::EnumWindows(
                 Some(collect_window),
-                (&mut windows as *mut Vec<RemoteAppWindow>) as LPARAM,
+                (&mut collector as *mut SnapshotCollector<'_>) as LPARAM,
             )
         };
-        if result == FALSE && windows.len() < MAX_WINDOWS {
+        if result == FALSE && collector.windows.len() < MAX_WINDOWS {
             hbb_common::throttled_log!(
                 Duration::from_secs(5),
                 warn,
@@ -93,7 +133,7 @@ pub(crate) fn snapshot() -> RemoteWindowSnapshot {
         }
     }
     RemoteWindowSnapshot {
-        windows,
+        windows: collector.windows,
         ..Default::default()
     }
 }
@@ -131,7 +171,7 @@ unsafe extern "system" fn activate_window(window: HWND, data: LPARAM) -> BOOL {
     if window as usize != request.handle {
         return TRUE;
     }
-    if !window_info(window).is_some_and(|info| info.id == request.id) {
+    if !window_info(window, None).is_some_and(|info| info.id == request.id) {
         return FALSE;
     }
     if winuser::IsIconic(window) != FALSE
@@ -162,18 +202,21 @@ unsafe extern "system" fn activate_window(window: HWND, data: LPARAM) -> BOOL {
 }
 
 unsafe extern "system" fn collect_window(window: HWND, data: LPARAM) -> BOOL {
-    let windows = &mut *(data as *mut Vec<RemoteAppWindow>);
-    if let Some(info) = window_info(window) {
-        windows.push(info);
+    let collector = &mut *(data as *mut SnapshotCollector<'_>);
+    if let Some(info) = window_info(window, Some(collector.skip_icons)) {
+        collector.windows.push(info);
     }
-    if windows.len() < MAX_WINDOWS {
+    if collector.windows.len() < MAX_WINDOWS {
         TRUE
     } else {
         FALSE
     }
 }
 
-unsafe fn window_info(window: HWND) -> Option<RemoteAppWindow> {
+unsafe fn window_info(
+    window: HWND,
+    skip_icons: Option<&HashSet<String>>,
+) -> Option<RemoteAppWindow> {
     let minimized = winuser::IsIconic(window) != FALSE;
     if winuser::IsWindowVisible(window) == FALSE
         || window == winuser::GetShellWindow()
@@ -226,37 +269,252 @@ unsafe fn window_info(window: HWND) -> Option<RemoteAppWindow> {
     if winuser::GetWindowThreadProcessId(window, &mut pid) == 0 {
         return None;
     }
+    let id = format!("{}:{pid}", window as usize);
+    let (app, exe_path) = process_info(pid);
+    let icon_png = match skip_icons {
+        Some(skip) if !skip.contains(&id) => {
+            extract_window_icon_png(window, exe_path.as_deref()).into()
+        }
+        _ => Default::default(),
+    };
     Some(RemoteAppWindow {
-        id: format!("{}:{pid}", window as usize),
+        id,
         title: String::from_utf16_lossy(&title[..length as usize]),
-        app: process_name(pid),
+        app,
         x,
         y,
         width,
         height,
         minimized,
+        icon_png,
         ..Default::default()
     })
 }
 
-unsafe fn process_name(pid: DWORD) -> String {
+unsafe fn process_info(pid: DWORD) -> (String, Option<Vec<u16>>) {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if process.is_null() {
-        return String::new();
+        return (String::new(), None);
     }
     let mut path = [0u16; 1024];
     let mut length = path.len() as DWORD;
     let found = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length);
     CloseHandle(process);
-    if found == FALSE {
-        return String::new();
+    if found == FALSE || length == 0 {
+        return (String::new(), None);
     }
-    let path = String::from_utf16_lossy(&path[..length as usize]);
-    Path::new(&path)
+    let slice = &path[..length as usize];
+    let path_str = String::from_utf16_lossy(slice);
+    let name = Path::new(&path_str)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
-        .to_owned()
+        .to_owned();
+    let mut wide = Vec::with_capacity(slice.len() + 1);
+    wide.extend_from_slice(slice);
+    wide.push(0);
+    (name, Some(wide))
+}
+
+struct WindowIcon {
+    handle: HICON,
+    owned: bool,
+}
+
+impl Drop for WindowIcon {
+    fn drop(&mut self) {
+        if self.owned && !self.handle.is_null() {
+            unsafe {
+                winuser::DestroyIcon(self.handle);
+            }
+        }
+    }
+}
+
+unsafe fn get_class_icon(window: HWND, index: i32) -> HICON {
+    #[cfg(target_pointer_width = "64")]
+    let raw = winuser::GetClassLongPtrW(window, index) as usize;
+    #[cfg(target_pointer_width = "32")]
+    let raw = winuser::GetClassLongW(window, index) as usize;
+    raw as HICON
+}
+
+unsafe fn resolve_window_icon(window: HWND, exe_path: Option<&[u16]>) -> Option<WindowIcon> {
+    for icon_kind in [ICON_BIG_KIND, ICON_SMALL2_KIND, ICON_SMALL_KIND] {
+        let mut result: DWORD_PTR = 0;
+        let ok = winuser::SendMessageTimeoutW(
+            window,
+            winuser::WM_GETICON,
+            icon_kind,
+            0,
+            winuser::SMTO_ABORTIFHUNG | winuser::SMTO_BLOCK,
+            ICON_QUERY_TIMEOUT_MS,
+            &mut result,
+        );
+        if ok != 0 && result != 0 {
+            return Some(WindowIcon {
+                handle: result as HICON,
+                owned: false,
+            });
+        }
+    }
+    for index in [GCL_ICON_BIG, GCL_ICON_SMALL] {
+        let handle = get_class_icon(window, index);
+        if !handle.is_null() {
+            return Some(WindowIcon {
+                handle,
+                owned: false,
+            });
+        }
+    }
+    if let Some(path) = exe_path {
+        let mut large: HICON = ptr::null_mut();
+        let count = ExtractIconExW(path.as_ptr(), 0, &mut large, ptr::null_mut(), 1);
+        if count > 0 && !large.is_null() {
+            return Some(WindowIcon {
+                handle: large,
+                owned: true,
+            });
+        }
+    }
+    None
+}
+
+unsafe fn draw_icon_dib(
+    mem_dc: HDC,
+    icon: HICON,
+    size: u32,
+    fill_byte: u8,
+    flags: UINT,
+) -> Option<Vec<u8>> {
+    let mut bmi: BITMAPINFO = mem::zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+        biWidth: size as i32,
+        biHeight: -(size as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..mem::zeroed()
+    };
+    let mut bits = ptr::null_mut();
+    let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp as _);
+        }
+        return None;
+    }
+    let byte_len = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
+    ptr::write_bytes(bits as *mut u8, fill_byte, byte_len);
+    let prev = SelectObject(mem_dc, bmp as _);
+    let ok = winuser::DrawIconEx(
+        mem_dc,
+        0,
+        0,
+        icon,
+        size as i32,
+        size as i32,
+        0,
+        ptr::null_mut(),
+        flags,
+    );
+    let pixels = if ok != FALSE {
+        Some(std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec())
+    } else {
+        None
+    };
+    SelectObject(mem_dc, prev);
+    DeleteObject(bmp as _);
+    pixels
+}
+
+fn bgra_icon_to_rgba(color_bgra: &[u8], mask_bgra: Option<&[u8]>) -> Option<Vec<u8>> {
+    if color_bgra.is_empty() || color_bgra.len() % 4 != 0 {
+        return None;
+    }
+    if let Some(mask) = mask_bgra {
+        if mask.len() != color_bgra.len() {
+            return None;
+        }
+    }
+    let mut rgba = vec![0u8; color_bgra.len()];
+    let mut any_visible = false;
+    match mask_bgra {
+        Some(mask) => {
+            for (i, px) in color_bgra.chunks_exact(4).enumerate() {
+                let m = &mask[i * 4..i * 4 + 4];
+                if m[0] == 0 && m[1] == 0 && m[2] == 0 {
+                    rgba[i * 4] = px[2];
+                    rgba[i * 4 + 1] = px[1];
+                    rgba[i * 4 + 2] = px[0];
+                    rgba[i * 4 + 3] = 255;
+                    any_visible = true;
+                }
+            }
+        }
+        None => {
+            for (i, px) in color_bgra.chunks_exact(4).enumerate() {
+                let a = px[3];
+                if a == 0 {
+                    continue;
+                }
+                any_visible = true;
+                let (r, g, b) = if a == 255 {
+                    (px[2], px[1], px[0])
+                } else {
+                    let a16 = u16::from(a);
+                    let unpremul = |c: u8| -> u8 {
+                        ((u16::from(c) * 255 + a16 / 2) / a16).min(255) as u8
+                    };
+                    (unpremul(px[2]), unpremul(px[1]), unpremul(px[0]))
+                };
+                rgba[i * 4] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = a;
+            }
+        }
+    }
+    any_visible.then_some(rgba)
+}
+
+unsafe fn extract_window_icon_png(window: HWND, exe_path: Option<&[u16]>) -> Vec<u8> {
+    let Some(icon) = resolve_window_icon(window, exe_path) else {
+        return Vec::new();
+    };
+    let screen_dc = winuser::GetDC(ptr::null_mut());
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    if !screen_dc.is_null() {
+        winuser::ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+    if mem_dc.is_null() {
+        return Vec::new();
+    }
+    let color_bgra = draw_icon_dib(mem_dc, icon.handle, ICON_SIZE, 0x00, winuser::DI_NORMAL);
+    let rgba = match color_bgra {
+        Some(color) => {
+            if color.chunks_exact(4).all(|px| px[3] == 0) {
+                let mask = draw_icon_dib(mem_dc, icon.handle, ICON_SIZE, 0xFF, winuser::DI_MASK);
+                mask.and_then(|m| bgra_icon_to_rgba(&color, Some(&m)))
+            } else {
+                bgra_icon_to_rgba(&color, None)
+            }
+        }
+        None => None,
+    };
+    DeleteDC(mem_dc);
+    let Some(rgba) = rgba else {
+        return Vec::new();
+    };
+    let mut png = Vec::new();
+    if repng::encode(&mut png, ICON_SIZE, ICON_SIZE, &rgba).is_ok()
+        && png.len() <= MAX_ICON_PNG_BYTES
+    {
+        png
+    } else {
+        Vec::new()
+    }
 }
 
 const MAX_TILE_WINDOWS: usize = 16;
@@ -332,7 +590,7 @@ unsafe extern "system" fn collect_tile_targets(window: HWND, data: LPARAM) -> BO
         if target.hwnd.is_some() || target.handle != handle {
             continue;
         }
-        let Some(info) = window_info(window) else {
+        let Some(info) = window_info(window, None) else {
             continue;
         };
         if info.id != target.id || info.minimized {
@@ -474,7 +732,8 @@ pub(crate) fn tile(ids: &[String], display_rect: (i32, i32, u32, u32)) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_tile_positions;
+    use super::{bgra_icon_to_rgba, compute_tile_positions, WindowSnapshots};
+    use base::message_proto::{RemoteAppWindow, RemoteWindowSnapshot};
 
     #[test]
     fn tiles_side_by_side_and_wraps_rows() {
@@ -500,5 +759,61 @@ mod tests {
             compute_tile_positions((0, 0, 1920, 1040), &[(2000, 500), (400, 400)]),
             None
         );
+    }
+
+    #[test]
+    fn converts_premultiplied_and_masked_bgra_icons() {
+        // 32-bit premultiplied pixel (B=20, G=40, R=100, A=128) + transparent pixel
+        let alpha_rgba = bgra_icon_to_rgba(&[20, 40, 100, 128, 0, 0, 0, 0], None).unwrap();
+        assert_eq!(&alpha_rgba[0..4], &[199, 80, 40, 128]);
+        assert_eq!(&alpha_rgba[4..8], &[0, 0, 0, 0]);
+
+        // Legacy masked icon: first pixel opaque (black mask), second transparent (white mask)
+        let masked_rgba = bgra_icon_to_rgba(
+            &[10, 20, 30, 0, 99, 99, 99, 0],
+            Some(&[0, 0, 0, 255, 255, 255, 255, 255]),
+        )
+        .unwrap();
+        assert_eq!(&masked_rgba[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&masked_rgba[4..8], &[0, 0, 0, 0]);
+
+        // Fully transparent icon returns None
+        assert_eq!(bgra_icon_to_rgba(&[0, 0, 0, 0], None), None);
+    }
+
+    #[test]
+    fn tracks_and_prunes_sent_window_icons() {
+        let mut tracker = WindowSnapshots::default();
+        let snap1 = RemoteWindowSnapshot {
+            windows: vec![
+                RemoteAppWindow {
+                    id: "1:10".into(),
+                    icon_png: vec![1, 2, 3].into(),
+                    ..Default::default()
+                },
+                RemoteAppWindow {
+                    id: "2:20".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        tracker.update_sent_icons(&snap1);
+        assert!(tracker.sent_icon_ids().contains("1:10"));
+        assert!(!tracker.sent_icon_ids().contains("2:20"));
+
+        let snap2 = RemoteWindowSnapshot {
+            windows: vec![RemoteAppWindow {
+                id: "1:10".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        tracker.update_sent_icons(&snap2);
+        assert!(tracker.sent_icon_ids().contains("1:10"));
+
+        let snap3 = RemoteWindowSnapshot::default();
+        tracker.update_sent_icons(&snap3);
+        assert!(tracker.sent_icon_ids().is_empty());
     }
 }
