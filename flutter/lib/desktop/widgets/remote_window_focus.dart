@@ -921,7 +921,7 @@ class DesktopFocusTaskbarSync {
     required RemoteAppWindow? selected,
     required bool isSelectedTab,
   }) {
-    if (!isWindows ||
+    if (!(isWindows || isMacOS) ||
         isWeb ||
         !isSelectedTab ||
         stateGlobal.windowId == kMainWindowId) {
@@ -960,7 +960,7 @@ class DesktopFocusTaskbarSync {
     required String peerId,
     required bool isSelectedTab,
   }) {
-    if (!isWindows ||
+    if (!(isWindows || isMacOS) ||
         isWeb ||
         !isSelectedTab ||
         stateGlobal.windowId == kMainWindowId) {
@@ -1000,6 +1000,20 @@ class DesktopFocusTaskbarSync {
     required String appId,
     required Uint8List? iconPng,
   }) async {
+    if (isMacOS) {
+      if (gen != _generation) return;
+      try {
+        await _kWindowTaskbarChannel.invokeMethod<void>(
+          'setFocusPresentation',
+          <String, dynamic>{
+            if (iconPng != null && iconPng.isNotEmpty) 'png': iconPng,
+          },
+        );
+      } catch (e) {
+        debugPrint('Failed to update macOS focus Dock presentation: $e');
+      }
+      return;
+    }
     int width = 0;
     int height = 0;
     Uint8List? rgba;

@@ -11,6 +11,10 @@ on:
         description: Build Windows x64
         type: boolean
         default: false
+      build_macos:
+        description: Build macOS DMG (unsigned)
+        type: boolean
+        default: false
       bundle_id:
         description: 'iOS only: enter your app Bundle ID (must match the profile for signing)'
         type: string
@@ -30,6 +34,11 @@ on:
         type: choice
         options: [portable, setup]
         default: portable
+      macos_arch:
+        description: 'macOS only: Apple Silicon (arm64) or Intel (x86_64)'
+        type: choice
+        options: [arm64, x86_64]
+        default: arm64
 
 permissions:
   contents: read
@@ -41,11 +50,12 @@ jobs:
     env:
       BUILD_IOS: ${{ inputs.build_ios }}
       BUILD_WINDOWS: ${{ inputs.build_windows }}
+      BUILD_MACOS: ${{ inputs.build_macos }}
       IOS_BUNDLE_ID: ${{ inputs.bundle_id }}
     steps:
       - shell: bash
         run: |
-          if [[ "$BUILD_IOS" != 'true' && "$BUILD_WINDOWS" != 'true' ]]; then
+          if [[ "$BUILD_IOS" != 'true' && "$BUILD_WINDOWS" != 'true' && "$BUILD_MACOS" != 'true' ]]; then
             echo '::error::Select at least one platform to build.'
             exit 1
           fi
@@ -77,3 +87,10 @@ jobs:
     with:
       reuse_bridge: true
       package: ${{ inputs.windows_package }}
+  macos:
+    if: inputs.build_macos
+    needs: bridge
+    uses: ./.github/workflows/macos-enhanced.yml
+    with:
+      reuse_bridge: true
+      arch: ${{ inputs.macos_arch }}

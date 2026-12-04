@@ -40,6 +40,50 @@ class MainFlutterWindow: NSWindow {
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
     )
+    private static let focusDockIcons = NSMapTable<NSWindow, NSImage>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: .strongMemory
+    )
+    private static var defaultDockIcon: NSImage?
+    private static var focusDockObserversRegistered = false
+
+    private static func ensureFocusDockObservers() {
+        guard !focusDockObserversRegistered else { return }
+        focusDockObserversRegistered = true
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let window = notification.object as? NSWindow else { return }
+            applyDockIcon(for: window)
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let window = notification.object as? NSWindow else { return }
+            focusDockIcons.removeObject(forKey: window)
+            let nextKey = NSApplication.shared.keyWindow
+            if nextKey == nil || nextKey === window {
+                applyDockIcon(for: nil)
+            } else {
+                applyDockIcon(for: nextKey)
+            }
+        }
+    }
+
+    private static func applyDockIcon(for window: NSWindow?) {
+        if let window = window, let custom = focusDockIcons.object(forKey: window) {
+            if defaultDockIcon == nil, let current = NSApplication.shared.applicationIconImage {
+                defaultDockIcon = current.copy() as? NSImage ?? current
+            }
+            NSApplication.shared.applicationIconImage = custom
+        } else if let original = defaultDockIcon {
+            NSApplication.shared.applicationIconImage = original
+        }
+    }
     private static let fullscreenObserver = NotificationCenter.default.addObserver(
         forName: NSWindow.willEnterFullScreenNotification,
         object: nil,
@@ -199,6 +243,40 @@ class MainFlutterWindow: NSWindow {
     }
 
     public func setMethodHandler(registrar: FlutterPluginRegistrar) {
+        MainFlutterWindow.ensureFocusDockObservers()
+        let taskbarChannel = FlutterMethodChannel(
+            name: "org.rustdesk.rustdesk/window_taskbar",
+            binaryMessenger: registrar.messenger
+        )
+        taskbarChannel.setMethodCallHandler({ (call, result) -> Void in
+            guard let window = registrar.view?.window else {
+                result(false)
+                return
+            }
+            switch call.method {
+            case "setFocusPresentation":
+                if let argMap = call.arguments as? [String: Any],
+                   let typed = argMap["png"] as? FlutterStandardTypedData,
+                   let image = NSImage(data: typed.data) {
+                    MainFlutterWindow.focusDockIcons.setObject(image, forKey: window)
+                } else {
+                    MainFlutterWindow.focusDockIcons.removeObject(forKey: window)
+                }
+                if window.isKeyWindow || NSApplication.shared.keyWindow == nil {
+                    MainFlutterWindow.applyDockIcon(for: window)
+                }
+                result(true)
+            case "clearFocusPresentation":
+                MainFlutterWindow.focusDockIcons.removeObject(forKey: window)
+                if window.isKeyWindow || NSApplication.shared.keyWindow == nil {
+                    MainFlutterWindow.applyDockIcon(for: nil)
+                }
+                result(true)
+            default:
+                result(FlutterMethodNotImplemented)
+            }
+        })
+
         let channel = FlutterMethodChannel(name: "org.rustdesk.rustdesk/host", binaryMessenger: registrar.messenger)
         channel.setMethodCallHandler({
             (call, result) -> Void in

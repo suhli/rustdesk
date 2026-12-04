@@ -1,0 +1,183 @@
+name: macOS Enhanced
+
+on:
+  workflow_call:
+    inputs:
+      reuse_bridge:
+        description: Use the bridge-artifact already built in the caller's run
+        type: boolean
+        default: false
+      arch:
+        description: Apple Silicon (arm64) or Intel (x86_64)
+        type: string
+        default: arm64
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Apple Silicon (arm64) or Intel (x86_64)'
+        type: choice
+        options: [arm64, x86_64]
+        default: arm64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-enhanced-${{ inputs.reuse_bridge && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bridge:
+    if: ${{ !inputs.reuse_bridge }}
+    uses: ./.github/workflows/bridge.yml
+  macos:
+    name: macOS ${{ inputs.arch == 'x86_64' && 'x86_64' || 'arm64' }}
+    needs: bridge
+    if: ${{ !cancelled() && (needs.bridge.result == 'success' || (inputs.reuse_bridge && needs.bridge.result == 'skipped')) }}
+    runs-on: ${{ inputs.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 180
+    env:
+      VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
+      MAC_RUST_VERSION: '1.81'
+      FLUTTER_VERSION: '3.24.5'
+      FLUTTER_MACOS_ARM_VERSION: '3.44.9'
+      VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+      TARGET: ${{ inputs.arch == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+      ARCH_NAME: ${{ inputs.arch == 'x86_64' && 'x86_64' || 'aarch64' }}
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build runtime
+        run: |
+          brew install llvm create-dmg
+          if ! command -v pkg-config &>/dev/null; then
+            brew install pkg-config
+          fi
+
+      - name: Install NASM 2.16
+        run: |
+          curl -fsSL -o nasm-2.16.03-macosx.zip https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip -o nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.arch == 'x86_64' && env.FLUTTER_VERSION || env.FLUTTER_MACOS_ARM_VERSION }}
+          cache: true
+
+      - name: Keep CocoaPods for Flutter 3.44 (arm64)
+        if: ${{ inputs.arch != 'x86_64' }}
+        run: flutter config --no-enable-swift-package-manager
+
+      - name: Apply upstream Flutter dropdown patch (x86_64)
+        if: ${{ inputs.arch == 'x86_64' }}
+        run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          patch="${GITHUB_WORKSPACE}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          if git apply --reverse --check "$patch" 2>/dev/null; then
+            echo "Flutter dropdown patch already applied; reusing cached SDK."
+          else
+            git apply "$patch"
+          fi
+
+      - name: Workaround for Flutter issue 133533
+        shell: bash
+        run: |
+          cd "$(dirname "$(which flutter)")"
+          if ! grep -q '//_setFramesEnabledState(false);' ../packages/flutter/lib/src/scheduler/binding.dart; then
+            sed -i '' -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+          fi
+          grep -n '_setFramesEnabledState(false);' ../packages/flutter/lib/src/scheduler/binding.dart
+
+      - name: Patch RustDesk sources for Flutter 3.44 (arm64)
+        if: ${{ inputs.arch != 'x86_64' }}
+        shell: bash
+        run: |
+          brew install gnu-sed
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ env.TARGET }}
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          prefix-key: macos-enhanced
+          key: ${{ env.ARCH_NAME }}
+
+      - name: Download bridge artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ inputs.arch == 'x86_64' && 'bridge-artifact' || 'bridge-artifact-flutter-3.44' }}
+          path: ./
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install native dependencies
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r log_file; do
+              echo "$log_file:"
+              echo "======"
+              cat "$log_file"
+              echo "======"
+            done
+            exit 1
+          fi
+
+      - name: Build RustDesk
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ env.TARGET }}" = "aarch64-apple-darwin" ]; then
+            MIN_MACOS_VERSION="12.3"
+            sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            sed -i '' -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+            sed -i '' -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+            sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+            echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
+            export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
+            EXTRA_ARGS="--screencapturekit"
+          fi
+          ./build.py --flutter --hwcodec --unix-file-copy-paste $EXTRA_ARGS
+
+      - name: Create unsigned DMG
+        run: |
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          create-dmg \
+            --icon "RustDesk.app" 200 190 \
+            --hide-extension "RustDesk.app" \
+            --window-size 800 400 \
+            --app-drop-link 600 185 \
+            "rustdesk-enhanced-macos-${{ env.ARCH_NAME }}.dmg" \
+            ./flutter/build/macos/Build/Products/Release/RustDesk.app
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: macos-enhanced-${{ env.ARCH_NAME }}-unsigned
+          path: rustdesk-enhanced-macos-${{ env.ARCH_NAME }}.dmg
+          if-no-files-found: error
+          retention-days: 14
