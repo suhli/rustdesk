@@ -804,7 +804,7 @@ jobs:
           - {
               arch: aarch64,
               target: aarch64-apple-ios,
-              os: macos-latest,
+              os: macos-15,
               vcpkg-triplet: arm64-ios,
             }
     steps:

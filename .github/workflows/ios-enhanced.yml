@@ -13,6 +13,10 @@ on:
       signing:
         type: string
         required: true
+      macos_runner:
+        description: GitHub-hosted macOS runner label
+        type: string
+        default: macos-15
     secrets:
       IOS_BUNDLE_ID:
         required: false
@@ -36,6 +40,11 @@ on:
         type: string
         default: org.rustdesk.enhanced.ios
         required: true
+      macos_runner:
+        description: 'GitHub-hosted macOS runner label'
+        type: choice
+        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
+        default: macos-15
 
 permissions:
   contents: read
@@ -51,7 +60,7 @@ jobs:
   ios:
     needs: bridge
     if: ${{ !cancelled() && (needs.bridge.result == 'success' || (inputs.reuse_bridge && needs.bridge.result == 'skipped')) }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 180
     env:
       VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
@@ -64,7 +73,9 @@ jobs:
           submodules: recursive
       - name: Select Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          fi
           xcodebuild -version
       - name: Native prerequisites
         run: brew install nasm yasm
