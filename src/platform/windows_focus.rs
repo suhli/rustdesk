@@ -20,7 +20,7 @@ use winapi::{
     um::{
         handleapi::CloseHandle,
         libloaderapi::GetModuleHandleW,
-        processthreadsapi::OpenProcess,
+        processthreadsapi::{GetCurrentThreadId, OpenProcess},
         shellapi::ExtractIconExW,
         winbase::QueryFullProcessImageNameW,
         wingdi::{
@@ -36,6 +36,10 @@ use winapi::{
 extern "system" {
     fn RegisterShellHookWindow(hwnd: HWND) -> BOOL;
     fn DeregisterShellHookWindow(hwnd: HWND) -> BOOL;
+    fn AttachThreadInput(id_attach: DWORD, id_attach_to: DWORD, attach: BOOL) -> BOOL;
+    fn AllowSetForegroundWindow(process_id: DWORD) -> BOOL;
+    fn BringWindowToTop(hwnd: HWND) -> BOOL;
+    fn SwitchToThisWindow(hwnd: HWND, alt_tab: BOOL);
 }
 
 #[link(name = "dwmapi")]
@@ -67,6 +71,10 @@ const HSHELL_HIGHBIT: usize = 0x8000;
 const HSHELL_RUDEAPPACTIVATED: usize = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
 const HSHELL_FLASH: usize = HSHELL_REDRAW | HSHELL_HIGHBIT;
 const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+const WS_EX_TOPMOST: i32 = 0x0000_0008;
+const ASFW_ANY: DWORD = 0xFFFF_FFFF;
+const HWND_TOPMOST: HWND = -1isize as HWND;
+const HWND_NOTOPMOST: HWND = -2isize as HWND;
 
 #[derive(Default)]
 struct FlashTracker {
@@ -330,6 +338,82 @@ pub(crate) fn activate(id: &str) {
     }
 }
 
+struct ThreadInputAttachment {
+    from: DWORD,
+    to: DWORD,
+    attached: bool,
+}
+
+impl ThreadInputAttachment {
+    unsafe fn attach(from: DWORD, to: DWORD) -> Self {
+        let attached =
+            from != 0 && to != 0 && from != to && AttachThreadInput(from, to, TRUE) != FALSE;
+        Self { from, to, attached }
+    }
+}
+
+impl Drop for ThreadInputAttachment {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                AttachThreadInput(self.from, self.to, FALSE);
+            }
+        }
+    }
+}
+
+unsafe fn bring_window_to_foreground(window: HWND) {
+    if winuser::IsIconic(window) != FALSE {
+        winuser::ShowWindowAsync(window, winuser::SW_RESTORE);
+    }
+    if winuser::SetForegroundWindow(window) != FALSE && winuser::GetForegroundWindow() == window {
+        return;
+    }
+
+    let cur_tid = GetCurrentThreadId();
+    let fg = winuser::GetForegroundWindow();
+    let fg_tid = if !fg.is_null() {
+        winuser::GetWindowThreadProcessId(fg, ptr::null_mut())
+    } else {
+        0
+    };
+    let target_tid = winuser::GetWindowThreadProcessId(window, ptr::null_mut());
+    {
+        let _fg_guard = ThreadInputAttachment::attach(cur_tid, fg_tid);
+        let _target_guard = if target_tid != fg_tid {
+            ThreadInputAttachment::attach(cur_tid, target_tid)
+        } else {
+            ThreadInputAttachment {
+                from: 0,
+                to: 0,
+                attached: false,
+            }
+        };
+        AllowSetForegroundWindow(ASFW_ANY);
+        BringWindowToTop(window);
+        winuser::SetForegroundWindow(window);
+    }
+
+    if winuser::GetForegroundWindow() != window {
+        SwitchToThisWindow(window, TRUE);
+    }
+
+    if winuser::GetForegroundWindow() != window {
+        let flags = winuser::SWP_NOMOVE
+            | winuser::SWP_NOSIZE
+            | winuser::SWP_NOACTIVATE
+            | winuser::SWP_ASYNCWINDOWPOS;
+        let already_topmost =
+            winuser::GetWindowLongW(window, winuser::GWL_EXSTYLE) & WS_EX_TOPMOST != 0;
+        if already_topmost {
+            winuser::SetWindowPos(window, winuser::HWND_TOP, 0, 0, 0, 0, flags);
+        } else {
+            winuser::SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            winuser::SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+    }
+}
+
 unsafe extern "system" fn activate_window(window: HWND, data: LPARAM) -> BOOL {
     let request = &*(data as *const Activation<'_>);
     if window as usize != request.handle {
@@ -338,29 +422,9 @@ unsafe extern "system" fn activate_window(window: HWND, data: LPARAM) -> BOOL {
     if !window_info(window, None).is_some_and(|info| info.id == request.id) {
         return FALSE;
     }
-    if winuser::IsIconic(window) != FALSE
-        && winuser::ShowWindowAsync(window, winuser::SW_RESTORE) == FALSE
-    {
-        hbb_common::log::trace!("Could not restore the selected remote window");
-        return FALSE;
-    }
-    if winuser::SetForegroundWindow(window) == FALSE {
-        let raised = winuser::SetWindowPos(
-            window,
-            winuser::HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            winuser::SWP_NOMOVE
-                | winuser::SWP_NOSIZE
-                | winuser::SWP_NOACTIVATE
-                | winuser::SWP_ASYNCWINDOWPOS,
-        );
-        hbb_common::log::trace!(
-            "Windows did not grant foreground focus to the selected window (raise requested: {})",
-            raised != FALSE
-        );
+    bring_window_to_foreground(window);
+    if let Ok(mut tracker) = FLASH_TRACKER.lock() {
+        tracker.clear_hwnd(window as usize);
     }
     FALSE
 }

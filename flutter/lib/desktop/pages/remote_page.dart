@@ -623,6 +623,12 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
+  void _activateFocusedWindow() {
+    if (_isSelectedTab && _windowFocus?.selected != null) {
+      unawaited(_windowFocus!.activateSelected());
+    }
+  }
+
   @override
   void onWindowFocus() {
     super.onWindowFocus();
@@ -631,9 +637,7 @@ class _RemotePageState extends State<RemotePage>
       _isWindowBlur = false;
     }
     _videoQuality?.setForeground(true);
-    if (_isSelectedTab && _windowFocus?.selected != null) {
-      unawaited(_windowFocus!.activateSelected());
-    }
+    _activateFocusedWindow();
     if (isMacOS) stateGlobal.getInputSource(force: true);
     stateGlobal.isFocused.value = true;
 
@@ -687,6 +691,7 @@ class _RemotePageState extends State<RemotePage>
     }
     WakelockManager.enable(_uniqueKey);
     _videoQuality?.setForeground(true);
+    _activateFocusedWindow();
     // Update pointer lock center when window is restored
     _updatePointerLockCenterIfNeeded();
   }
@@ -697,6 +702,7 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowMaximize();
     WakelockManager.enable(_uniqueKey);
     _videoQuality?.setForeground(true);
+    _activateFocusedWindow();
     // Update pointer lock center when window is maximized
     _updatePointerLockCenterIfNeeded();
   }
