@@ -48,6 +48,8 @@ const ICON_BIG_KIND: usize = 1;
 const ICON_SMALL2_KIND: usize = 2;
 const GCL_ICON_BIG: i32 = -14;
 const GCL_ICON_SMALL: i32 = -34;
+const DI_MASK: UINT = 0x0001;
+const DI_NORMAL: UINT = 0x0003;
 
 #[derive(Default)]
 pub(crate) struct WindowSnapshots {
@@ -491,11 +493,11 @@ unsafe fn extract_window_icon_png(window: HWND, exe_path: Option<&[u16]>) -> Vec
     if mem_dc.is_null() {
         return Vec::new();
     }
-    let color_bgra = draw_icon_dib(mem_dc, icon.handle, ICON_SIZE, 0x00, winuser::DI_NORMAL);
+    let color_bgra = draw_icon_dib(mem_dc, icon.handle, ICON_SIZE, 0x00, DI_NORMAL);
     let rgba = match color_bgra {
         Some(color) => {
             if color.chunks_exact(4).all(|px| px[3] == 0) {
-                let mask = draw_icon_dib(mem_dc, icon.handle, ICON_SIZE, 0xFF, winuser::DI_MASK);
+                let mask = draw_icon_dib(mem_dc, icon.handle, ICON_SIZE, 0xFF, DI_MASK);
                 mask.and_then(|m| bgra_icon_to_rgba(&color, Some(&m)))
             } else {
                 bgra_icon_to_rgba(&color, None)
