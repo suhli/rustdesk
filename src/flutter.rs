@@ -980,6 +980,14 @@ impl InvokeUiSession for FlutterHandler {
                         );
                     }
                 }
+                if window.flash_seq > 0 {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert(
+                            "flash_seq".to_owned(),
+                            serde_json::Value::from(window.flash_seq),
+                        );
+                    }
+                }
                 item
             })
             .collect();

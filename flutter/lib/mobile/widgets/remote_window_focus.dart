@@ -16,12 +16,13 @@ const _fitOption = 'mobile-window-focus-fit';
 
 class RemoteAppWindow {
   const RemoteAppWindow(this.id, this.title, this.app, this.rect,
-      {this.minimized = false, this.iconPng});
+      {this.minimized = false, this.iconPng, this.flashSeq = 0});
 
   final String id, title, app;
   final Rect rect;
   final bool minimized;
   final Uint8List? iconPng;
+  final int flashSeq;
 
   RemoteAppWindow withIcon(Uint8List? iconPng) => RemoteAppWindow(
         id,
@@ -30,6 +31,7 @@ class RemoteAppWindow {
         rect,
         minimized: minimized,
         iconPng: iconPng,
+        flashSeq: flashSeq,
       );
 
   Map<String, dynamic> toJson() => {
@@ -43,6 +45,7 @@ class RemoteAppWindow {
         'minimized': minimized,
         if (iconPng != null && iconPng!.isNotEmpty)
           'icon': base64Encode(iconPng!),
+        if (flashSeq > 0) 'flash_seq': flashSeq,
       };
 
   static RemoteAppWindow? parse(Object? value) {
@@ -71,6 +74,8 @@ class RemoteAppWindow {
         }
       } catch (_) {}
     }
+    final rawFlash = value['flash_seq'];
+    final flashSeq = rawFlash is int && rawFlash > 0 ? rawFlash : 0;
     return RemoteAppWindow(
         id,
         title,
@@ -80,7 +85,8 @@ class RemoteAppWindow {
             : Rect.fromLTWH(x.toDouble(), y.toDouble(), width.toDouble(),
                 height.toDouble()),
         minimized: minimized,
-        iconPng: iconPng);
+        iconPng: iconPng,
+        flashSeq: flashSeq);
   }
 }
 
@@ -371,6 +377,7 @@ class RemoteWindowFocus extends ChangeNotifier {
           _select(window);
         } else if (window.title != selection.title ||
             window.app != selection.app ||
+            window.flashSeq != selection.flashSeq ||
             !identical(window.iconPng, selection.iconPng)) {
           selected = window;
           notifyListeners();

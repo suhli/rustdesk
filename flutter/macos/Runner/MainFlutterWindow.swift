@@ -266,6 +266,14 @@ class MainFlutterWindow: NSWindow {
                     MainFlutterWindow.applyDockIcon(for: window)
                 }
                 result(true)
+            case "flashFocusWindow":
+                if let argMap = call.arguments as? [String: Any],
+                   let active = argMap["active"] as? Bool,
+                   active,
+                   (!window.isKeyWindow || !NSApplication.shared.isActive) {
+                    NSApplication.shared.requestUserAttention(.informationalRequest)
+                }
+                result(true)
             case "clearFocusPresentation":
                 MainFlutterWindow.focusDockIcons.removeObject(forKey: window)
                 if window.isKeyWindow || NSApplication.shared.keyWindow == nil {

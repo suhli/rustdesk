@@ -690,6 +690,24 @@ void main() {
     expect(focus.selected?.title, 'Tab 2 - Chrome');
     expect(focus.selected?.iconPng, pngBytes);
     expect(notifications, greaterThan(afterInitial));
+
+    // Poll with flash_seq updates selected flashSeq and notifies listeners.
+    final beforeFlash = notifications;
+    peer.onRemoteWindows!.call(jsonEncode([
+      {
+        'id': '7:8',
+        'title': 'Tab 2 - Chrome',
+        'app': 'chrome.exe',
+        'minimized': false,
+        'x': 100,
+        'y': 100,
+        'width': 800,
+        'height': 600,
+        'flash_seq': 3,
+      }
+    ]));
+    expect(focus.selected?.flashSeq, 3);
+    expect(notifications, greaterThan(beforeFlash));
   });
 
   test('focus taskbar title and AppUserModelID formatting', () {

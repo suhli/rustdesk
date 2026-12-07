@@ -910,6 +910,9 @@ class DesktopFocusTaskbarSync {
   static String? _activeAppId;
   static Uint8List? _activeIconPng;
   static int _generation = 0;
+  static String? _lastFlashWindowKey;
+  static int _lastFlashSeq = 0;
+  static bool _flashingActive = false;
 
   static Uint8List? _decodedSourcePng;
   static int _decodedWidth = 0;
@@ -942,6 +945,8 @@ class DesktopFocusTaskbarSync {
           .catchError((_) {}));
     }
 
+    _syncFlash(peerId: peerId, selected: selected);
+
     final appId = buildFocusAppUserModelId(peerId: peerId, window: selected);
     final iconPng = selected.iconPng;
     final iconUnchanged = _bytesEqual(_activeIconPng, iconPng);
@@ -969,12 +974,47 @@ class DesktopFocusTaskbarSync {
     _clear(peerId: peerId, restoreTitle: true);
   }
 
+  static void _syncFlash({
+    required String peerId,
+    required RemoteAppWindow selected,
+  }) {
+    final windowKey = '$peerId\x00${selected.id}';
+    if (_lastFlashWindowKey != windowKey) {
+      if (_flashingActive) {
+        _flashingActive = false;
+        unawaited(_kWindowTaskbarChannel
+            .invokeMethod<void>('flashFocusWindow', const {'active': false})
+            .catchError((_) {}));
+      }
+      _lastFlashWindowKey = windowKey;
+      _lastFlashSeq = selected.flashSeq;
+      return;
+    }
+    final seq = selected.flashSeq;
+    if (seq > 0 && seq != _lastFlashSeq) {
+      _lastFlashSeq = seq;
+      _flashingActive = true;
+      unawaited(_kWindowTaskbarChannel
+          .invokeMethod<void>('flashFocusWindow', const {'active': true})
+          .catchError((_) {}));
+    } else if (seq == 0 && _flashingActive) {
+      _lastFlashSeq = 0;
+      _flashingActive = false;
+      unawaited(_kWindowTaskbarChannel
+          .invokeMethod<void>('flashFocusWindow', const {'active': false})
+          .catchError((_) {}));
+    }
+  }
+
   static void _clear({required String peerId, required bool restoreTitle}) {
-    if (!_overridden && _activeTitleKey == null) return;
+    if (!_overridden && _activeTitleKey == null && !_flashingActive) return;
     _overridden = false;
     _activeTitleKey = null;
     _activeAppId = null;
     _activeIconPng = null;
+    _lastFlashWindowKey = null;
+    _lastFlashSeq = 0;
+    _flashingActive = false;
     _generation++;
     if (restoreTitle) {
       unawaited(WindowController.fromWindowId(stateGlobal.windowId)

@@ -1,20 +1,25 @@
 use base::message_proto::{RemoteAppWindow, RemoteWindowSnapshot};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     mem,
     path::Path,
     ptr,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, Once,
+    },
     time::{Duration, Instant},
 };
 use winapi::{
     shared::{
         basetsd::DWORD_PTR,
-        minwindef::{BOOL, DWORD, FALSE, LPARAM, TRUE, UINT},
+        minwindef::{BOOL, DWORD, FALSE, LPARAM, LRESULT, TRUE, UINT, WPARAM},
         ntdef::HRESULT,
         windef::{HDC, HICON, HWND, RECT},
     },
     um::{
         handleapi::CloseHandle,
+        libloaderapi::GetModuleHandleW,
         processthreadsapi::OpenProcess,
         shellapi::ExtractIconExW,
         winbase::QueryFullProcessImageNameW,
@@ -26,6 +31,12 @@ use winapi::{
         winuser,
     },
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterShellHookWindow(hwnd: HWND) -> BOOL;
+    fn DeregisterShellHookWindow(hwnd: HWND) -> BOOL;
+}
 
 #[link(name = "dwmapi")]
 extern "system" {
@@ -50,6 +61,135 @@ const GCL_ICON_BIG: i32 = -14;
 const GCL_ICON_SMALL: i32 = -34;
 const DI_MASK: UINT = 0x0001;
 const DI_NORMAL: UINT = 0x0003;
+const HSHELL_WINDOWACTIVATED: usize = 4;
+const HSHELL_REDRAW: usize = 6;
+const HSHELL_HIGHBIT: usize = 0x8000;
+const HSHELL_RUDEAPPACTIVATED: usize = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
+const HSHELL_FLASH: usize = HSHELL_REDRAW | HSHELL_HIGHBIT;
+const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+
+#[derive(Default)]
+struct FlashTracker {
+    next_seq: u32,
+    flashing: HashMap<usize, u32>,
+}
+
+impl FlashTracker {
+    fn on_shell_event(&mut self, event: usize, hwnd: usize) {
+        if hwnd == 0 {
+            return;
+        }
+        match event {
+            HSHELL_FLASH => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                if self.next_seq == 0 {
+                    self.next_seq = 1;
+                }
+                if self.flashing.len() >= MAX_WINDOWS * 2 && !self.flashing.contains_key(&hwnd) {
+                    self.flashing.clear();
+                }
+                self.flashing.insert(hwnd, self.next_seq);
+            }
+            HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_REDRAW => {
+                self.flashing.remove(&hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_hwnd(&mut self, hwnd: usize) {
+        if hwnd != 0 {
+            self.flashing.remove(&hwnd);
+        }
+    }
+
+    fn flash_seq(&self, hwnd: usize) -> u32 {
+        self.flashing.get(&hwnd).copied().unwrap_or(0)
+    }
+
+    fn prune(&mut self, active_hwnds: &HashSet<usize>) {
+        self.flashing.retain(|hwnd, _| active_hwnds.contains(hwnd));
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref FLASH_TRACKER: Mutex<FlashTracker> = Mutex::new(FlashTracker::default());
+}
+static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
+static FLASH_LISTENER_START: Once = Once::new();
+
+unsafe extern "system" fn shell_hook_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let shell_msg = SHELLHOOK_MSG.load(Ordering::Relaxed);
+    if shell_msg != 0 && msg == shell_msg {
+        if let Ok(mut tracker) = FLASH_TRACKER.lock() {
+            tracker.on_shell_event(wparam, lparam as usize);
+        }
+        return 0;
+    }
+    winuser::DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_flash_listener_started() {
+    FLASH_LISTENER_START.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("win-focus-flash".to_owned())
+            .spawn(|| unsafe {
+                let shellhook_name: Vec<u16> =
+                    "SHELLHOOK".encode_utf16().chain(std::iter::once(0)).collect();
+                let msg_id = winuser::RegisterWindowMessageW(shellhook_name.as_ptr());
+                if msg_id == 0 {
+                    return;
+                }
+                SHELLHOOK_MSG.store(msg_id, Ordering::Relaxed);
+
+                let class_name: Vec<u16> = "RustDeskFocusShellHook"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let hinstance = GetModuleHandleW(ptr::null());
+                let wc = winuser::WNDCLASSW {
+                    lpfnWndProc: Some(shell_hook_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: class_name.as_ptr(),
+                    ..mem::zeroed()
+                };
+                winuser::RegisterClassW(&wc);
+
+                let hwnd = winuser::CreateWindowExW(
+                    winuser::WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class_name.as_ptr(),
+                    ptr::null(),
+                    winuser::WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinstance,
+                    ptr::null_mut(),
+                );
+                if hwnd.is_null() {
+                    return;
+                }
+                if RegisterShellHookWindow(hwnd) == FALSE {
+                    winuser::DestroyWindow(hwnd);
+                    return;
+                }
+                let mut msg: winuser::MSG = mem::zeroed();
+                while winuser::GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    winuser::DispatchMessageW(&msg);
+                }
+                DeregisterShellHookWindow(hwnd);
+                winuser::DestroyWindow(hwnd);
+            });
+    });
+}
 
 #[derive(Default)]
 pub(crate) struct WindowSnapshots {
@@ -119,6 +259,11 @@ pub(crate) fn snapshot_for_connection(skip_icons: &HashSet<String>) -> RemoteWin
         skip_icons,
     };
     if super::windows_touch::on_default_input_desktop() {
+        ensure_flash_listener_started();
+        let fg = unsafe { winuser::GetForegroundWindow() } as usize;
+        if let Ok(mut tracker) = FLASH_TRACKER.lock() {
+            tracker.clear_hwnd(fg);
+        }
         let result = unsafe {
             winuser::EnumWindows(
                 Some(collect_window),
@@ -132,6 +277,23 @@ pub(crate) fn snapshot_for_connection(skip_icons: &HashSet<String>) -> RemoteWin
                 "Could not enumerate windows: {}",
                 std::io::Error::last_os_error()
             );
+        }
+        let active_hwnds: HashSet<usize> = collector
+            .windows
+            .iter()
+            .filter_map(|w| w.id.split_once(':')?.0.parse::<usize>().ok())
+            .collect();
+        if let Ok(mut tracker) = FLASH_TRACKER.lock() {
+            tracker.prune(&active_hwnds);
+            for window in &mut collector.windows {
+                if let Some(hwnd) = window
+                    .id
+                    .split_once(':')
+                    .and_then(|(h, _)| h.parse::<usize>().ok())
+                {
+                    window.flash_seq = tracker.flash_seq(hwnd);
+                }
+            }
         }
     }
     RemoteWindowSnapshot {
@@ -734,8 +896,12 @@ pub(crate) fn tile(ids: &[String], display_rect: (i32, i32, u32, u32)) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{bgra_icon_to_rgba, compute_tile_positions, WindowSnapshots};
+    use super::{
+        bgra_icon_to_rgba, compute_tile_positions, FlashTracker, WindowSnapshots, HSHELL_FLASH,
+        HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWACTIVATED,
+    };
     use base::message_proto::{RemoteAppWindow, RemoteWindowSnapshot};
+    use std::collections::HashSet;
 
     #[test]
     fn tiles_side_by_side_and_wraps_rows() {
@@ -817,5 +983,34 @@ mod tests {
         let snap3 = RemoteWindowSnapshot::default();
         tracker.update_sent_icons(&snap3);
         assert!(tracker.sent_icon_ids().is_empty());
+    }
+
+    #[test]
+    fn tracks_and_clears_shell_flash_events() {
+        let mut tracker = FlashTracker::default();
+        assert_eq!(tracker.flash_seq(100), 0);
+
+        tracker.on_shell_event(HSHELL_FLASH, 100);
+        let first = tracker.flash_seq(100);
+        assert!(first > 0);
+
+        tracker.on_shell_event(HSHELL_FLASH, 100);
+        assert!(tracker.flash_seq(100) > first);
+
+        tracker.on_shell_event(HSHELL_WINDOWACTIVATED, 100);
+        assert_eq!(tracker.flash_seq(100), 0);
+
+        tracker.on_shell_event(HSHELL_FLASH, 200);
+        assert!(tracker.flash_seq(200) > 0);
+        tracker.on_shell_event(HSHELL_RUDEAPPACTIVATED, 200);
+        assert_eq!(tracker.flash_seq(200), 0);
+
+        tracker.on_shell_event(HSHELL_FLASH, 300);
+        tracker.on_shell_event(HSHELL_REDRAW, 300);
+        assert_eq!(tracker.flash_seq(300), 0);
+
+        tracker.on_shell_event(HSHELL_FLASH, 400);
+        tracker.prune(&HashSet::from([500usize]));
+        assert_eq!(tracker.flash_seq(400), 0);
     }
 }

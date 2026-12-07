@@ -173,6 +173,19 @@ HICON CreateIconFromRgba(const std::vector<uint8_t>& rgba, int width,
   return icon;
 }
 
+void SetWindowFlash(HWND hwnd, bool active) {
+  if (active && GetForegroundWindow() == hwnd) {
+    return;
+  }
+  FLASHWINFO fw = {};
+  fw.cbSize = sizeof(FLASHWINFO);
+  fw.hwnd = hwnd;
+  fw.dwFlags = active ? (FLASHW_TRAY | FLASHW_TIMERNOFG) : FLASHW_STOP;
+  fw.uCount = active ? 3 : 0;
+  fw.dwTimeout = 0;
+  FlashWindowEx(&fw);
+}
+
 void RestoreWindowIcon(HWND hwnd) {
   auto& registry = WindowIconRegistry();
   auto it = registry.find(hwnd);
@@ -296,7 +309,26 @@ void Win32Taskbar::RegisterMethodChannel(
           return;
         }
 
+        if (call.method_name() == "flashFocusWindow") {
+          bool active = false;
+          if (call.arguments()) {
+            if (const auto* map =
+                    std::get_if<flutter::EncodableMap>(call.arguments())) {
+              auto it = map->find(flutter::EncodableValue("active"));
+              if (it != map->end()) {
+                if (const auto* b = std::get_if<bool>(&it->second)) {
+                  active = *b;
+                }
+              }
+            }
+          }
+          SetWindowFlash(hwnd, active);
+          result->Success(true);
+          return;
+        }
+
         if (call.method_name() == "clearFocusPresentation") {
+          SetWindowFlash(hwnd, false);
           RestoreWindowIcon(hwnd);
           SetWindowAppUserModelId(hwnd, "");
           result->Success(true);
