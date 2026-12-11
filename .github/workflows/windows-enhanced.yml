@@ -60,6 +60,47 @@ jobs:
       - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
         with:
           version: '15.0.6'
+      - name: Ensure unzip for Flutter setup
+        # Git for Windows >= 2.56.1 removed unzip.exe from Git Bash, which subosito/flutter-action calls.
+        shell: bash
+        run: |
+          if command -v unzip >/dev/null 2>&1; then
+            exit 0
+          fi
+          shim_dir="${RUNNER_TEMP}/unzip-bin"
+          mkdir -p "$shim_dir"
+          cat <<'EOF' > "$shim_dir/unzip"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dest="."
+          archive=""
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -d)
+                dest="$2"
+                shift 2
+                ;;
+              -d*)
+                dest="${1#-d}"
+                shift
+                ;;
+              -*)
+                shift
+                ;;
+              *)
+                if [[ -z "$archive" ]]; then
+                  archive="$1"
+                fi
+                shift
+                ;;
+            esac
+          done
+          mkdir -p "$dest"
+          sevenzip="$(command -v 7z || echo '/c/Program Files/7-Zip/7z.exe')"
+          exec "$sevenzip" x -y -bso0 -bsp0 "-o$(cygpath -w "$dest")" "$(cygpath -w "$archive")"
+          EOF
+          chmod +x "$shim_dir/unzip"
+          cygpath -w "$shim_dir" >> "$GITHUB_PATH"
       - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
         with:
           channel: stable
