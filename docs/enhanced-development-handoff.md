@@ -2,16 +2,23 @@
 
 ## 接手基线
 
-当前维护分支是 `shuhangli-enhance`，本次交接对应代码提交 `adf54a59b`。对照基线是上游 RustDesk 标签 `1.5.3`（`95cca3f66`），由 `b0dd50234` 合入增强分支。最初的 iOS 增强从 1.5.0 开始，已在合并前进入分支。查看完整定制内容时从 `1.5.3` 开始比较，查看升级后的迭代时从 `b0dd50234` 开始。
+当前维护分支是 `shuhangli-enhance`，对照基线已从上游 RustDesk `1.5.3`（`95cca3f66`）升级至正式版标签 `1.5.5`（`c8fcee54f`），升级前备份引用保留在本地分支 `backup/shuhangli-enhance-pre-1.5.5`（`75da86127`）。最初的 iOS 增强从 1.5.0 开始，此前由 `b0dd50234` 合入 `1.5.3`；查看完整定制内容时从 `1.5.5` 开始比较。
 
 ```powershell
 git status -sb
-git log --first-parent --oneline 1.5.3..HEAD
-git diff --stat 1.5.3 HEAD
-git diff 1.5.3 HEAD -- . ':(exclude)src/lang'
+git log --first-parent --oneline 1.5.5..HEAD
+git diff --stat 1.5.5 HEAD
+git diff 1.5.5 HEAD -- . ':(exclude)src/lang'
 ```
 
-基线到交接提交共有 149 个变更文件，其中 54 个为 `src/lang/` 本地化文件。`libs/hbb_common` 在两端都指向 `fae47e024dd83cef6aaecde0aa7d11731df11649`。这批功能部署在 RustDesk 应用两端，继续使用现有 hbbs/hbbr。iOS 与 Android 使用相同的移动端触控、窗口专注和本地画质代码，前两项依赖带相应能力的 Windows 被控端。Tailnet、首页、方向、宏、密码自动填充和 PiP 是 iOS 专属功能。
+`libs/hbb_common` 子模块已随上游 `1.5.5` 更新至 `4aa4ed26519b15ede45ca3fa5b955c687b4cd3ae`（含批量配置保留键、键盘模式默认继承与 TCP/WebSocket 错误传递修复）。这批增强功能部署在 RustDesk 客户端两端，继续使用现有 hbbs/hbbr，不引入新的服务端依赖。iOS 与 Android 使用相同的移动端触控、窗口专注和本地画质代码；桌面端（Windows / macOS）同样支持窗口专注、本地画质增强以及焦点应用图标/标题/任务栏闪烁同步；Tailnet、首页、方向、宏、密码自动填充和 PiP 是 iOS 专属功能。
+
+### 1.5.5 合并注意事项
+
+- **锁文件与 CI 强制校验。** 上游 `1.5.5` 在 `bridge.yml` 与 `flutter-build.yml` 中启用了 `flutter pub get --enforce-lockfile`，并通过 `.github/patches/flutter_3.22_bridge_pubspec.lock.diff` 和 `.github/patches/flutter_3.44_pubspec.lock.diff` 分别修补 Flutter 3.22.3 与 3.44.9 的锁文件。`flutter/pubspec.lock` 已对齐至上游 `1.5.5`（Dart `>=3.5.0 <4.0.0`），确保上述两份补丁和 `apply_flutter_3.44_source_patches.sh` 均可直接命中。本地若使用 Flutter 3.35.6，切勿提交其重新生成的 `pubspec.lock`。
+- **移动端画布与按键工具栏分层。** 上游 `0f65927e9` 将 `KeyHelpTools`、`CursorPaint` 和触控模式 `FloatingMouse` 移至手势区外的 `withKeyHelpTools`。合并 `remote_page.dart` 时保留了该分层修复，同时在窗口专注开启时隐藏外层 `CursorPaint`（由 `RemoteWindowFocusView` 内嵌绘制，避免双光标），在 Windows 原生多点触控模式下隐藏 `FloatingMouse` / `FloatingMouseWidgets`。
+- **桌面/移动工具栏定制隐藏选项。** `remote_toolbar.dart` 与 `remote_page.dart` 均接入上游新增的 `kOptionHideToolbarDisplaySettings` 与 `kOptionHideToolbarKeyboardSettings` 开关，同时保留窗口专注按钮、桌面端显示菜单中的专注/画质入口，以及移动端 Windows 指针模式切换。
+- **上游安全修复完整保留。** 完整保留上游 `1.5.5` 的全部安全修复，包括 Windows portable service 的 IPC 服务端身份认证（`95d37867e`）、Unix IPC 凭据认证（`38e00b622`）、Linux logind 会话切换撤销 uinput（`c79b29fb2`）、Linux root 终端限制（`7d9549726`）、`rustls 0.23.46`、以及授权前禁止响应剪贴板/键鼠权限切换（`fcb485bb9` / `febee50a6`）。
 
 ## 功能与代码入口
 
@@ -48,7 +55,7 @@ Console 账号表单把用户名和密码放进同一个原生 AutoFill 组，�
 - **统一入口。** 手动运行 `Enhanced Build`，选择 iOS、Windows 或两者；至少选一个，构建 iOS 时需填写独立 Bundle ID。它复用同一运行中的 `bridge-artifact`，各平台也可以单独手动构建。手动入口依赖工作流文件存在于 GitHub 默认分支。按仓库规则使用与目标提交对应的原生 bridge 产物，本地不要运行 `flutter_rust_bridge_codegen`。[统一工作流](../.github/workflows/enhanced-build.yml) · [Bridge 工作流](../.github/workflows/bridge.yml) · [仓库开发规则](../AGENTS.md)
 - **iOS。** Enhanced CI 固定 Flutter 3.24.5、Rust 1.75、Go 1.26.5、Xcode 16.4 和 `macos-15`。当前 Xcode 工程和 Podfile 的最低目标为 iOS 15.0。先生成真机 ARM64 `libEmbeddedTailnet.a` 和许可证清单，再用 `cargo rustc --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib --crate-type staticlib` 生成 Rust 库，由 Xcode 链接。现有脚本提供真机 slice。`unsigned` 产出供 LiveContainer 或重签名的 IPA，`development`、`ad-hoc`、`app-store` 需要匹配证书与 profile。构建脚本使用独立 Bundle ID 和原有 RustDesk 图标，CI 校验实际 IPA 内的 iPhone/iPad 图标。上游 `flutter-build.yml` 的 iOS job 也接入了 Go 静态库，合并上游时要保留。旧功能文档中的 1.5.0 是开发起点，AutoFill 文档中的 iOS 13.0 是当时的部署目标说明。[iOS 工作流](../.github/workflows/ios-enhanced.yml) · [Podfile](../flutter/ios/Podfile) · [原有平台工作流](../.github/workflows/flutter-build.yml) · [本地 iOS 构建和签名说明](ios-enhanced.md#github-actions)
 - **Windows。** `Windows Enhanced` 使用 `windows-2022`、x64 vcpkg、Flutter 3.24.5/Rust 1.75 及上游 Flutter 补丁。`portable` 上传 `windows-enhanced-x64-unsigned`，包含可运行的目录包；`setup` 复用上游 WiX 工程，上传 `windows-enhanced-x64-setup-unsigned`。两种产物均未签名。关键提交为 `a97970ac1`、`98bf5cf51`、`d4c39a2fc`。[Windows 工作流](../.github/workflows/windows-enhanced.yml) · [MSI 工程](../res/msi/)
-- **Flutter 依赖。** `pubspec.yaml` 增加着色器资源。当前提交的 `pubspec.lock` 声明 Dart `>=3.8.0-0 <4.0.0`，而 Enhanced CI 用 Flutter 3.24.5。切换 SDK 后先按工作流执行 `flutter pub get`，核对解析结果和锁文件差异，再运行测试。本工作区 PATH 上的 Flutter 是 3.35.6，历史文档记录它和现有 `extended_text` 的兼容问题。[Flutter manifest](../flutter/pubspec.yaml) · [锁文件](../flutter/pubspec.lock)
+- **Flutter 依赖。** `pubspec.yaml` 仅增加着色器资源，未引入额外第三方 Dart 包。`pubspec.lock` 已与上游 `1.5.5` 保持一致（Dart `>=3.5.0 <4.0.0`、Flutter `>=3.24.0`），以兼容 Enhanced CI 的 Flutter 3.24.5、上游 `bridge.yml`（3.22.3 / 3.44.9）以及 `flutter pub get --enforce-lockfile`。本工作区 PATH 上的 Flutter 是 3.35.6，与现有 `extended_text 14.0.0` 及 `DialogTheme`/`TabBarTheme` 存在已知版本差异，在本地执行测试时使用 `flutter test --no-pub` 并避免改写 `pubspec.lock`。[Flutter manifest](../flutter/pubspec.yaml) · [锁文件](../flutter/pubspec.lock)
 
 在仓库根目录运行 Rust 测试，在 `libs/ios_tailnet` 运行 Go 测试，在 `flutter` 运行 Flutter 测试。
 
@@ -61,7 +68,7 @@ flutter test --no-pub
 
 ## 验证状态与接手后的验收
 
-- **本次复跑。** `base` 单测 19 项通过，3 项需要 Windows 符号链接权限而跳过。Go 完整套件的 `TestProxyUsesTailnetDialAndPreservesResponse` 返回 502，独立的回环连接验证也被当前沙盒拒绝。跳过这一项后其他 Go 测试通过，完整套件仍需在允许回环的环境重跑。Flutter 定向复跑未得到测试结果。
+- **1.5.5 合并验证。** `cargo test --locked -p base --lib` 21 项通过、3 项因缺少 Windows 符号链接权限跳过（含 `key_names_do_not_collide_with_hbb_common` 和 `native_touch` 协议单测）；`libs/ios_tailnet` 的 `go vet ./...` 与 `go test -count=1 ./...` 全部 6 项通过；核心合并 Dart 文件的 `flutter analyze --no-pub --no-fatal-infos` 无错误；不依赖 `lib/common.dart` 的 5 组 Flutter 增强单测（12 项）全部通过，其余依赖 `lib/common.dart` / `extended_text 14.0.0` 的用例因本地 Flutter 3.35.6 与 3.24.5 源码差异需在 CI（Flutter 3.24.5）运行；`.github/patches/flutter_3.22_bridge_pubspec.lock.diff`、`.github/patches/flutter_3.44_pubspec.lock.diff` 及 `apply_flutter_3.44_source_patches.sh` 锚点均校验通过；全部 52 份翻译文件与 `src/lang/template.rs` 的 949 个键完全一致。
 - **历史记录。** Flutter 全量测试 202 项通过、1 项跳过，Go 测试和 `go vet` 曾通过。历史 Windows 环境的完整 Flutter/Rust 构建缺少 Opus 和 libvpx 头文件。`adf54a59b` 的 GitHub Actions 产物、安装和真机闭环需单独确认。[历史验证记录](ios-enhanced.md#本地验证与真机验收)
 - **回归用例入口。** 输入模式用 `mobile_pointer_mode_test.dart`，窗口专注用 `window_focus_geometry_test.dart` 与 `window_focus_unavailable_test.dart`，画质用 `mobile_super_resolution_test.dart`。iOS 的主要用例在 `ios_tailnet_test.dart`、`ios_orientation_test.dart`、`ios_keyboard_macro_test.dart`、`ios_session_macro_menu_test.dart` 和 `password_autofill_test.dart`。[Flutter 测试目录](../flutter/test/)
 

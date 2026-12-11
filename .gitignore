@@ -63,3 +63,4 @@ flutter/web/
 /flutter/ios/IosEnhancements/THIRD-PARTY-NOTICES.txt
 # Local git worktrees
 .worktrees/
+flutter/*.sh
