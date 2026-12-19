@@ -34,7 +34,18 @@ target 'Runner' do
 end
 
 post_install do |installer|
+  min_target = ENV['MACOSX_DEPLOYMENT_TARGET']
+  min_version = min_target && Gem::Version.correct?(min_target) ? Gem::Version.new(min_target) : nil
+  clamp_target = lambda do |config|
+    next unless min_version
+    current = config.build_settings['MACOSX_DEPLOYMENT_TARGET'].to_s
+    if current.empty? || !Gem::Version.correct?(current) || Gem::Version.new(current) < min_version
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = min_target
+    end
+  end
+  installer.pods_project.build_configurations.each(&clamp_target)
   installer.pods_project.targets.each do |target|
     flutter_additional_macos_build_settings(target)
+    target.build_configurations.each(&clamp_target)
   end
 end
