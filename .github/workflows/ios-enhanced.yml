@@ -28,7 +28,7 @@ on:
       release_tag:
         description: Target GitHub Release tag (created as prerelease if missing)
         type: string
-        default: enhanced-latest
+        default: 1.5.5-enhance.rc1
     secrets:
       IOS_BUNDLE_ID:
         required: false
@@ -66,9 +66,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'GitHub Release tag (default: enhanced-latest prerelease)'
+        description: 'GitHub Release tag (default: 1.5.5-enhance.rc1 prerelease)'
         type: string
-        default: enhanced-latest
+        default: 1.5.5-enhance.rc1
 
 permissions:
   contents: write
@@ -257,8 +257,8 @@ jobs:
         if: inputs.publish_release
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
         with:
-          tag_name: ${{ inputs.release_tag || 'enhanced-latest' }}
-          name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          tag_name: ${{ inputs.release_tag || '1.5.5-enhance.rc1' }}
+          name: ${{ inputs.release_tag || '1.5.5-enhance.rc1' }}
           prerelease: true
           fail_on_unmatched_files: true
           files: release-assets/rustdesk-enhanced-ios-arm64-${{ inputs.signing }}.ipa

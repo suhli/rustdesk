@@ -48,9 +48,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'GitHub Release tag (default: enhanced-latest prerelease)'
+        description: 'GitHub Release tag (default: 1.5.5-enhance.rc1 prerelease)'
         type: string
-        default: enhanced-latest
+        default: 1.5.5-enhance.rc1
 
 permissions:
   contents: write
