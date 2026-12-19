@@ -21,6 +21,14 @@ on:
         description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
         type: string
         default: ''
+      publish_release:
+        description: Publish the built IPA to GitHub Releases
+        type: boolean
+        default: true
+      release_tag:
+        description: Target GitHub Release tag (created as prerelease if missing)
+        type: string
+        default: enhanced-latest
     secrets:
       IOS_BUNDLE_ID:
         required: false
@@ -53,9 +61,17 @@ on:
         description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
         type: string
         default: ''
+      publish_release:
+        description: 'Publish built IPA to GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'GitHub Release tag (default: enhanced-latest prerelease)'
+        type: string
+        default: enhanced-latest
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ios-enhanced-${{ inputs.reuse_bridge && github.run_id || github.ref }}
@@ -223,6 +239,23 @@ jobs:
           if-no-files-found: error
           path: flutter/build/ios/ipa/*.ipa
           retention-days: 14
+      - name: Stage release IPA
+        if: inputs.publish_release
+        run: |
+          ipa_path="$(find flutter/build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
+          test -n "$ipa_path"
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp "$ipa_path" "release-assets/rustdesk-enhanced-ios-arm64-${SIGNING_MODE}.ipa"
+      - name: Publish iOS IPA to Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+        with:
+          tag_name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: release-assets/rustdesk-enhanced-ios-arm64-${{ inputs.signing }}.ipa
       - name: Remove signing material
         if: always() && inputs.signing != 'unsigned'
         run: |

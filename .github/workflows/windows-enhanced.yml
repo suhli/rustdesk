@@ -10,6 +10,14 @@ on:
       package:
         type: string
         default: portable
+      publish_release:
+        description: Publish the built Windows artifact to GitHub Releases
+        type: boolean
+        default: true
+      release_tag:
+        description: Target GitHub Release tag (created as prerelease if missing)
+        type: string
+        default: enhanced-latest
   workflow_dispatch:
     inputs:
       package:
@@ -17,9 +25,17 @@ on:
         type: choice
         options: [portable, setup]
         default: portable
+      publish_release:
+        description: 'Publish built artifact to GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'GitHub Release tag (default: enhanced-latest prerelease)'
+        type: string
+        default: enhanced-latest
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: windows-enhanced-${{ inputs.reuse_bridge && github.run_id || github.ref }}
@@ -177,6 +193,22 @@ jobs:
           path: ${{ env.WINDOWS_BUNDLE }}/
           if-no-files-found: error
           retention-days: 14
+      - name: Package portable ZIP for Release
+        if: inputs.publish_release && inputs.package == 'portable'
+        run: |
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+          $zipPath = Join-Path $releaseDir 'rustdesk-enhanced-windows-x64-portable-unsigned.zip'
+          Compress-Archive -Path (Join-Path $env:WINDOWS_BUNDLE '*') -DestinationPath $zipPath -Force
+      - name: Publish Windows portable ZIP to Release
+        if: inputs.publish_release && inputs.package == 'portable'
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+        with:
+          tag_name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: release-assets/rustdesk-enhanced-windows-x64-portable-unsigned.zip
       - name: Add MSBuild to PATH
         if: inputs.package == 'setup'
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
@@ -193,12 +225,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = Get-ChildItem -Path 'Package/bin/*/Release/en-us/Package.msi' -File | Select-Object -First 1
           if (-not $installer) { throw 'MSBuild did not produce the x64 MSI' }
-          Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $env:RUNNER_TEMP 'rustdesk-enhanced-x64-setup.msi')
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+          Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $releaseDir 'rustdesk-enhanced-windows-x64-setup-unsigned.msi') -Force
       - name: Upload Windows installer
         if: inputs.package == 'setup'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: windows-enhanced-x64-setup-unsigned
-          path: ${{ runner.temp }}/rustdesk-enhanced-x64-setup.msi
+          path: release-assets/rustdesk-enhanced-windows-x64-setup-unsigned.msi
           if-no-files-found: error
           retention-days: 14
+      - name: Publish Windows installer to Release
+        if: inputs.publish_release && inputs.package == 'setup'
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+        with:
+          tag_name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: release-assets/rustdesk-enhanced-windows-x64-setup-unsigned.msi

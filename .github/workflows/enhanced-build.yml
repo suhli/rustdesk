@@ -43,9 +43,17 @@ on:
         type: choice
         options: [arm64, x86_64]
         default: arm64
+      publish_release:
+        description: 'Publish built artifacts to GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'GitHub Release tag (default: enhanced-latest prerelease)'
+        type: string
+        default: enhanced-latest
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   validate:
@@ -59,6 +67,8 @@ jobs:
       MACOS_ARCH: ${{ inputs.macos_arch }}
       MACOS_RUNNER: ${{ inputs.macos_runner }}
       MACOS_RUNNER_CUSTOM: ${{ inputs.macos_runner_custom }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       - shell: bash
         run: |
@@ -68,6 +78,10 @@ jobs:
           fi
           if [[ "$BUILD_IOS" == 'true' && -z "${IOS_BUNDLE_ID//[[:space:]]/}" ]]; then
             echo '::error::Enter an iOS Bundle ID when building iOS.'
+            exit 1
+          fi
+          if [[ "$PUBLISH_RELEASE" == 'true' && ( -z "${RELEASE_TAG//[[:space:]]/}" || "$RELEASE_TAG" =~ [[:space:]] ) ]]; then
+            echo '::error::Enter a valid release_tag without whitespace when publish_release is enabled.'
             exit 1
           fi
           if [[ "$BUILD_IOS" == 'true' || "$BUILD_MACOS" == 'true' ]]; then
@@ -114,6 +128,8 @@ jobs:
       signing: ${{ inputs.signing }}
       macos_runner: ${{ inputs.macos_runner }}
       macos_runner_custom: ${{ inputs.macos_runner_custom }}
+      publish_release: ${{ inputs.publish_release }}
+      release_tag: ${{ inputs.release_tag }}
     secrets:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
@@ -126,6 +142,8 @@ jobs:
     with:
       reuse_bridge: true
       package: ${{ inputs.windows_package }}
+      publish_release: ${{ inputs.publish_release }}
+      release_tag: ${{ inputs.release_tag }}
   macos:
     if: inputs.build_macos
     needs: bridge
@@ -135,3 +153,5 @@ jobs:
       arch: ${{ inputs.macos_arch }}
       macos_runner: ${{ inputs.macos_runner }}
       macos_runner_custom: ${{ inputs.macos_runner_custom }}
+      publish_release: ${{ inputs.publish_release }}
+      release_tag: ${{ inputs.release_tag }}

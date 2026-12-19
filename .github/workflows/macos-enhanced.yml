@@ -19,6 +19,14 @@ on:
         description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
         type: string
         default: ''
+      publish_release:
+        description: Publish the built DMG to GitHub Releases
+        type: boolean
+        default: true
+      release_tag:
+        description: Target GitHub Release tag (created as prerelease if missing)
+        type: string
+        default: enhanced-latest
   workflow_dispatch:
     inputs:
       arch:
@@ -35,9 +43,17 @@ on:
         description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
         type: string
         default: ''
+      publish_release:
+        description: 'Publish built DMG to GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'GitHub Release tag (default: enhanced-latest prerelease)'
+        type: string
+        default: enhanced-latest
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: macos-enhanced-${{ inputs.reuse_bridge && github.run_id || github.ref }}
@@ -67,6 +83,7 @@ jobs:
       VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
       TARGET: ${{ inputs.arch == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
       ARCH_NAME: ${{ inputs.arch == 'x86_64' && 'x86_64' || 'aarch64' }}
+      DMG_NAME: rustdesk-enhanced-macos-${{ inputs.arch == 'x86_64' && 'x86_64' || 'arm64' }}-unsigned.dmg
     steps:
       - name: Verify runner architecture
         run: |
@@ -226,19 +243,29 @@ jobs:
           if [ -w "$CREATE_DMG" ]; then
             sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
           fi
-          rm -f "rustdesk-enhanced-macos-${{ env.ARCH_NAME }}.dmg"
+          rm -f "${{ env.DMG_NAME }}"
           create-dmg \
             --icon "RustDesk.app" 200 190 \
             --hide-extension "RustDesk.app" \
             --window-size 800 400 \
             --app-drop-link 600 185 \
-            "rustdesk-enhanced-macos-${{ env.ARCH_NAME }}.dmg" \
+            "${{ env.DMG_NAME }}" \
             ./flutter/build/macos/Build/Products/Release/RustDesk.app
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: macos-enhanced-${{ env.ARCH_NAME }}-unsigned
-          path: rustdesk-enhanced-macos-${{ env.ARCH_NAME }}.dmg
+          path: ${{ env.DMG_NAME }}
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish macOS DMG to Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+        with:
+          tag_name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          name: ${{ inputs.release_tag || 'enhanced-latest' }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: ${{ env.DMG_NAME }}
