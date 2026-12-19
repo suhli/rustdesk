@@ -125,13 +125,18 @@ jobs:
               fi
             done
           fi
-          for pkg in llvm create-dmg; do
+          for pkg in llvm create-dmg libtool; do
             if ! brew list --formula "$pkg" >/dev/null 2>&1; then
               brew install "$pkg"
             fi
           done
-          if ! command -v pkg-config >/dev/null 2>&1; then
-            brew install pkg-config
+          for cmd in cmake ninja pkg-config yasm autoconf automake; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              brew install "$cmd"
+            fi
+          done
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
           fi
 
       - name: Install NASM 2.16

@@ -128,11 +128,17 @@ jobs:
               fi
             done
           fi
-          for pkg in nasm yasm; do
-            if ! command -v "$pkg" >/dev/null 2>&1; then
-              brew install "$pkg"
+          if ! brew list --formula libtool >/dev/null 2>&1; then
+            brew install libtool
+          fi
+          for cmd in cmake ninja pkg-config nasm yasm autoconf automake; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              brew install "$cmd"
             fi
           done
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           channel: stable
