@@ -25,10 +25,14 @@ on:
         options: [unsigned, development, ad-hoc, app-store]
         default: unsigned
       macos_runner:
-        description: 'iOS only: GitHub-hosted macOS runner label'
+        description: 'iOS & macOS: runner preset (auto uses macos-15 for iOS/arm64 and macos-15-intel for x86_64; supports GitHub public, getmac, self-hosted)'
         type: choice
-        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
-        default: macos-15
+        options: [auto, macos-15, macos-15-intel, macos-26, macos-26-intel, getmac, self-hosted]
+        default: auto
+      macos_runner_custom:
+        description: 'iOS & macOS optional: custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
+        type: string
+        default: ''
       windows_package:
         description: 'Windows only: portable ZIP or setup MSI (unsigned)'
         type: choice
@@ -52,6 +56,9 @@ jobs:
       BUILD_WINDOWS: ${{ inputs.build_windows }}
       BUILD_MACOS: ${{ inputs.build_macos }}
       IOS_BUNDLE_ID: ${{ inputs.bundle_id }}
+      MACOS_ARCH: ${{ inputs.macos_arch }}
+      MACOS_RUNNER: ${{ inputs.macos_runner }}
+      MACOS_RUNNER_CUSTOM: ${{ inputs.macos_runner_custom }}
     steps:
       - shell: bash
         run: |
@@ -62,6 +69,37 @@ jobs:
           if [[ "$BUILD_IOS" == 'true' && -z "${IOS_BUNDLE_ID//[[:space:]]/}" ]]; then
             echo '::error::Enter an iOS Bundle ID when building iOS.'
             exit 1
+          fi
+          if [[ "$BUILD_IOS" == 'true' || "$BUILD_MACOS" == 'true' ]]; then
+            if [[ -n "$MACOS_RUNNER_CUSTOM" ]]; then
+              if [[ "$MACOS_RUNNER_CUSTOM" != "${MACOS_RUNNER_CUSTOM#"${MACOS_RUNNER_CUSTOM%%[![:space:]]*}"}" || "$MACOS_RUNNER_CUSTOM" != "${MACOS_RUNNER_CUSTOM%"${MACOS_RUNNER_CUSTOM##*[![:space:]]}"}" ]]; then
+                echo '::error::macos_runner_custom must not have leading or trailing whitespace.'
+                exit 1
+              fi
+              if [[ "$MACOS_RUNNER_CUSTOM" == \[* ]]; then
+                python3 -c '
+          import json, os, sys
+          raw = os.environ["MACOS_RUNNER_CUSTOM"]
+          try:
+              parsed = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error::Invalid JSON array in macos_runner_custom: {exc}")
+              sys.exit(1)
+          if not isinstance(parsed, list) or not parsed or not all(isinstance(x, str) and x.strip() for x in parsed):
+              print("::error::macos_runner_custom JSON array must be a non-empty list of non-empty strings.")
+              sys.exit(1)
+          '
+              fi
+            elif [[ "$BUILD_MACOS" == 'true' ]]; then
+              if [[ "$MACOS_ARCH" == 'x86_64' && ( "$MACOS_RUNNER" == 'macos-15' || "$MACOS_RUNNER" == 'macos-26' || "$MACOS_RUNNER" == 'getmac' ) ]]; then
+                echo "::error::macOS x86_64 requires an Intel runner (use auto, macos-15-intel, macos-26-intel, self-hosted, or macos_runner_custom)."
+                exit 1
+              fi
+              if [[ "$MACOS_ARCH" == 'arm64' && ( "$MACOS_RUNNER" == 'macos-15-intel' || "$MACOS_RUNNER" == 'macos-26-intel' ) ]]; then
+                echo "::error::macOS arm64 requires an Apple Silicon runner (use auto, macos-15, macos-26, getmac, self-hosted, or macos_runner_custom)."
+                exit 1
+              fi
+            fi
           fi
   bridge:
     needs: validate
@@ -75,6 +113,7 @@ jobs:
       bundle_id: ${{ inputs.bundle_id }}
       signing: ${{ inputs.signing }}
       macos_runner: ${{ inputs.macos_runner }}
+      macos_runner_custom: ${{ inputs.macos_runner_custom }}
     secrets:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
@@ -94,3 +133,5 @@ jobs:
     with:
       reuse_bridge: true
       arch: ${{ inputs.macos_arch }}
+      macos_runner: ${{ inputs.macos_runner }}
+      macos_runner_custom: ${{ inputs.macos_runner_custom }}

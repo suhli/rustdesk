@@ -11,6 +11,14 @@ on:
         description: Apple Silicon (arm64) or Intel (x86_64)
         type: string
         default: arm64
+      macos_runner:
+        description: Runner preset (auto, macos-15, macos-15-intel, macos-26, macos-26-intel, getmac, self-hosted)
+        type: string
+        default: auto
+      macos_runner_custom:
+        description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       arch:
@@ -18,6 +26,15 @@ on:
         type: choice
         options: [arm64, x86_64]
         default: arm64
+      macos_runner:
+        description: 'Runner preset (auto uses macos-15 for arm64 and macos-15-intel for x86_64; supports GitHub public, getmac, self-hosted)'
+        type: choice
+        options: [auto, macos-15, macos-15-intel, macos-26, macos-26-intel, getmac, self-hosted]
+        default: auto
+      macos_runner_custom:
+        description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -34,7 +51,13 @@ jobs:
     name: macOS ${{ inputs.arch == 'x86_64' && 'x86_64' || 'arm64' }}
     needs: bridge
     if: ${{ !cancelled() && (needs.bridge.result == 'success' || (inputs.reuse_bridge && needs.bridge.result == 'skipped')) }}
-    runs-on: ${{ inputs.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: >-
+      ${{ fromJSON(
+      inputs.macos_runner_custom != '' && (startsWith(inputs.macos_runner_custom, '[') && inputs.macos_runner_custom || toJSON(inputs.macos_runner_custom)) ||
+      inputs.macos_runner == 'self-hosted' && (inputs.arch == 'x86_64' && '["self-hosted","macOS","X64"]' || '["self-hosted","macOS","ARM64"]') ||
+      (inputs.macos_runner == '' || inputs.macos_runner == 'auto') && (inputs.arch == 'x86_64' && '"macos-15-intel"' || '"macos-15"') ||
+      toJSON(inputs.macos_runner)
+      ) }}
     timeout-minutes: 180
     env:
       VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
@@ -45,12 +68,28 @@ jobs:
       TARGET: ${{ inputs.arch == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
       ARCH_NAME: ${{ inputs.arch == 'x86_64' && 'x86_64' || 'aarch64' }}
     steps:
+      - name: Verify runner architecture
+        run: |
+          host_arch="$(uname -m)"
+          expected_arch="${{ inputs.arch == 'x86_64' && 'x86_64' || 'arm64' }}"
+          echo "Runner host arch: ${host_arch}, requested arch: ${expected_arch}"
+          if [ "$host_arch" != "$expected_arch" ]; then
+            echo "::error::Requested macOS arch '${expected_arch}' does not match runner host arch '${host_arch}'. Choose a matching runner."
+            exit 1
+          fi
+
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
         with:
           script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            const cacheUrl = process.env.ACTIONS_CACHE_URL || '';
+            const runtimeToken = process.env.ACTIONS_RUNTIME_TOKEN || '';
+            core.exportVariable('ACTIONS_CACHE_URL', cacheUrl);
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', runtimeToken);
+            if (!cacheUrl || !runtimeToken) {
+              core.warning('ACTIONS_CACHE_URL or ACTIONS_RUNTIME_TOKEN is not set; disabling vcpkg x-gha binary cache.');
+              core.exportVariable('VCPKG_BINARY_SOURCES', 'clear');
+            }
 
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -60,17 +99,34 @@ jobs:
 
       - name: Install build runtime
         run: |
-          brew install llvm create-dmg
-          if ! command -v pkg-config &>/dev/null; then
+          if ! command -v brew >/dev/null 2>&1; then
+            for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+              if [ -x "$candidate" ]; then
+                eval "$("$candidate" shellenv)"
+                echo "$(dirname "$candidate")" >> "$GITHUB_PATH"
+                break
+              fi
+            done
+          fi
+          for pkg in llvm create-dmg; do
+            if ! brew list --formula "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
+          if ! command -v pkg-config >/dev/null 2>&1; then
             brew install pkg-config
           fi
 
       - name: Install NASM 2.16
         run: |
-          curl -fsSL -o nasm-2.16.03-macosx.zip https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
-          unzip -o nasm-2.16.03-macosx.zip
-          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
-          nasm --version
+          nasm_dir="${RUNNER_TEMP}/nasm-2.16.03"
+          nasm_bin="${RUNNER_TEMP}/nasm-bin"
+          mkdir -p "$nasm_dir" "$nasm_bin"
+          curl -fsSL -o "${nasm_dir}/nasm-2.16.03-macosx.zip" https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip -o "${nasm_dir}/nasm-2.16.03-macosx.zip" -d "$nasm_dir"
+          install -m 0755 "${nasm_dir}/nasm-2.16.03/nasm" "${nasm_bin}/nasm"
+          echo "$nasm_bin" >> "$GITHUB_PATH"
+          "${nasm_bin}/nasm" --version
 
       - name: Install Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
@@ -107,7 +163,9 @@ jobs:
         if: ${{ inputs.arch != 'x86_64' }}
         shell: bash
         run: |
-          brew install gnu-sed
+          if ! brew list --formula gnu-sed >/dev/null 2>&1; then
+            brew install gnu-sed
+          fi
           export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
           bash .github/patches/apply_flutter_3.44_source_patches.sh
 
@@ -165,7 +223,10 @@ jobs:
       - name: Create unsigned DMG
         run: |
           CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
-          sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          if [ -w "$CREATE_DMG" ]; then
+            sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          fi
+          rm -f "rustdesk-enhanced-macos-${{ env.ARCH_NAME }}.dmg"
           create-dmg \
             --icon "RustDesk.app" 200 190 \
             --hide-extension "RustDesk.app" \

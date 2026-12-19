@@ -14,9 +14,13 @@ on:
         type: string
         required: true
       macos_runner:
-        description: GitHub-hosted macOS runner label
+        description: Runner preset (auto, macos-15, macos-15-intel, macos-26, macos-26-intel, getmac, self-hosted)
         type: string
-        default: macos-15
+        default: auto
+      macos_runner_custom:
+        description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
+        type: string
+        default: ''
     secrets:
       IOS_BUNDLE_ID:
         required: false
@@ -41,10 +45,14 @@ on:
         default: org.rustdesk.enhanced.ios
         required: true
       macos_runner:
-        description: 'GitHub-hosted macOS runner label'
+        description: 'Runner preset (auto uses macos-15; supports GitHub public, getmac, self-hosted)'
         type: choice
-        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
-        default: macos-15
+        options: [auto, macos-15, macos-15-intel, macos-26, macos-26-intel, getmac, self-hosted]
+        default: auto
+      macos_runner_custom:
+        description: 'Optional custom runs-on override (single label like getmac-sequoia or JSON array like ["self-hosted","macOS","my-mac"])'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -60,7 +68,13 @@ jobs:
   ios:
     needs: bridge
     if: ${{ !cancelled() && (needs.bridge.result == 'success' || (inputs.reuse_bridge && needs.bridge.result == 'skipped')) }}
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: >-
+      ${{ fromJSON(
+      inputs.macos_runner_custom != '' && (startsWith(inputs.macos_runner_custom, '[') && inputs.macos_runner_custom || toJSON(inputs.macos_runner_custom)) ||
+      inputs.macos_runner == 'self-hosted' && '["self-hosted","macOS"]' ||
+      (inputs.macos_runner == '' || inputs.macos_runner == 'auto') && '"macos-15"' ||
+      toJSON(inputs.macos_runner)
+      ) }}
     timeout-minutes: 180
     env:
       VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
@@ -73,12 +87,36 @@ jobs:
           submodules: recursive
       - name: Select Xcode
         run: |
-          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
-            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          target_dev_dir="/Applications/Xcode_16.4.app/Contents/Developer"
+          if [ -d "$target_dev_dir" ]; then
+            current_dev_dir="$(xcode-select -p 2>/dev/null || true)"
+            if [ "$current_dev_dir" != "$target_dev_dir" ]; then
+              if sudo -n xcode-select -s "$target_dev_dir" 2>/dev/null; then
+                echo "Selected Xcode via xcode-select: $target_dev_dir"
+              else
+                echo "DEVELOPER_DIR=$target_dev_dir" >> "$GITHUB_ENV"
+                export DEVELOPER_DIR="$target_dev_dir"
+                echo "Selected Xcode via DEVELOPER_DIR (no passwordless sudo): $target_dev_dir"
+              fi
+            fi
           fi
           xcodebuild -version
       - name: Native prerequisites
-        run: brew install nasm yasm
+        run: |
+          if ! command -v brew >/dev/null 2>&1; then
+            for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+              if [ -x "$candidate" ]; then
+                eval "$("$candidate" shellenv)"
+                echo "$(dirname "$candidate")" >> "$GITHUB_PATH"
+                break
+              fi
+            done
+          fi
+          for pkg in nasm yasm; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           channel: stable
@@ -97,8 +135,14 @@ jobs:
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
         with:
           script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            const cacheUrl = process.env.ACTIONS_CACHE_URL || '';
+            const runtimeToken = process.env.ACTIONS_RUNTIME_TOKEN || '';
+            core.exportVariable('ACTIONS_CACHE_URL', cacheUrl);
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', runtimeToken);
+            if (!cacheUrl || !runtimeToken) {
+              core.warning('ACTIONS_CACHE_URL or ACTIONS_RUNTIME_TOKEN is not set; disabling vcpkg x-gha binary cache.');
+              core.exportVariable('VCPKG_BINARY_SOURCES', 'clear');
+            }
       - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
         with:
           vcpkgGitCommitId: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
